@@ -133,7 +133,7 @@ address lines, data lines and cell bits):
   f × 100 = 40,000,000 / count with a 32/16 shift-subtract division, giving `LINE 60.00HZ`.
   If there is no edge within 0.2 s: `NO LINE SENS`. Anything outside 2 % of 50 or 60 Hz gets ERR.
 - **E clock:** the ms and Hz figures use the build constant `EKHZ` (default 1995 kHz, from the
-  faulty meter's 7.980 MHz Y601; `python3 tools/asm.py ... -D EKHZ=2000` for an 8 MHz board).
+  working meter's (66511) 7.980 MHz Y601; `python3 tools/asm.py ... -D EKHZ=2000` for an 8 MHz board).
 - **Why both.** The NMI is E/65536, so it is counted in the same clock it is measured with, and
   only shows a missing tick or a wrong divider. Mains is an independent reference, so a crystal
   3 % fast shows as `LINE 58.26HZ` with ERR.

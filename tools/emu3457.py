@@ -32,7 +32,7 @@ from emu6809 import CPU, IllegalOpcode  # noqa: E402
 
 DEFAULT_ROM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "firmware",
                            "main-controller-66511", "03457-88810_U602.bin")
-E_HZ = 1_995_000                # Y601 = 7.980 MHz / 4 (photo of the faulty meter's 66511, 2026-11-15)
+E_HZ = 1_995_000                # Y601 = 7.980 MHz / 4 (photo of the working meter's 66511, 2026-11-15)
 NMI_PERIOD = 65536
 WATCHDOG = 1 << 20
 UART_BYTE_CYCLES = 117          # 11 bits at 187.5 kbit/s ~= 58.7 us

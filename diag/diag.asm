@@ -51,7 +51,7 @@
         include "hw.inc"
         include "display.inc"
 
-* E clock in kHz: Y601 / 4. The faulty meter's 66511 has a 7.980 MHz crystal -> 1995.
+* E clock in kHz: Y601 / 4. The working meter's 66511 has a 7.980 MHz crystal -> 1995.
 * Override with -D EKHZ=2000 for an 8.000 MHz board. Must be a multiple of 5 (see below).
         ifndef  EKHZ
 EKHZ    equ     1995
