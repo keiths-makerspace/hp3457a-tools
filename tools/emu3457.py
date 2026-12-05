@@ -15,7 +15,8 @@ firmware; anything marked (verify) in the comments is an assumption.
    $0038 IN1: b0-5 keyboard rows I5,I3,I6,I1,I2,I4 (active low), b6 JM621, b7 LINE_FREQ
    $003A OUT1: keyboard columns O6,O1,O4,O8,O5,O3,O2,O7 (active low); b0 also MASK* (NMI gate)
    $003C OUT2: b0 PWO b1 PHI1 b2 PHI2 b3 INA b4 SYNC b5 ISA b6 VMCMPLT b7 OTL* (watchdog)
-  Timers: E = 2 MHz. NMI every 65536 E cycles (32.768 ms) when OUT1.b0 = 1.
+  Timers: E = 2 MHz. NMI 65536 E cycles (32.768 ms) after the last rising edge of OTL (and
+          every 65536 cycles while nothing kicks), when OUT1.b0 = 1. Each OTL kick restarts it.
           Watchdog: reset after 1,048,576 cycles (524.288 ms) without a rising edge of OTL.
 
 Usage:
@@ -835,6 +836,11 @@ class Board:
                 self.out2 = v
                 if v & 0x80 and not old & 0x80:
                     self.last_kick = self.cpu.cycles
+                    # the kick restarts the counter chain that makes the NMI tick as well as
+                    # the watchdog (66501 manual: U514/U515 reset by INOP activity). Shown on
+                    # both meters, 2026-12-05: a ROM that kicks more often than every 32.8 ms
+                    # gets no NMI at all. HP's ROM kicks only in its NMI handler.
+                    self.next_nmi = self.cpu.cycles + NMI_PERIOD
                     if self.nve_until >= self.cpu.cycles:
                         self.nve_until = self.cpu.cycles - 1    # OTL kick closes NVE (verify)
                 for f in self.out2_listeners:
@@ -876,6 +882,7 @@ class Board:
     def hw_reset(self, why):
         self.resets.append((self.cpu.cycles, why))
         self.last_kick = self.cpu.cycles
+        self.next_nmi = self.cpu.cycles + NMI_PERIOD     # RESET also clears the counters
         self.last_reset_cycle = self.cpu.cycles
         self.cal_armed = True
         self.nve_until = -1

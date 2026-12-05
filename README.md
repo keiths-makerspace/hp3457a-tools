@@ -35,7 +35,9 @@ Python 3, standard library only (`tkinter` for the front panel).
 | `tools/forthpatch.py`, `tools/dispx_patch.py` | Build patched ROM images ([docs/DISPLAY.md](docs/DISPLAY.md)) |
 | `tools/fix_checksum.py` | Fix the ROM checksum of a patched image |
 | `tools/romcompare.py` | Compare a ROM read from a meter with a reference image |
-| `tools/calimage.py` | Validate/decode a cal-RAM dump |
+| `tools/calimage.py` | Validate/decode a cal-RAM dump (WinGPIB files, and calxfer files with a checksum trailer) |
+| `tools/calxfer.py` | Cal-RAM backup/restore through the diagnostic ROM's HP-IB mode and a Prologix adapter ([docs/CAL_TRANSFER.md](docs/CAL_TRANSFER.md)) |
+| `calxfer/` | The same as a small C++ program with a GUI (FLTK), for Windows, Linux and macOS ([calxfer/README.md](calxfer/README.md)) |
 | `tools/asm.py`, `tools/lwmap.py`, `tools/cyclecheck.py` | Assemble with lwasm, labelled PC traces, cycle counts |
 | `tools/coverage.py` | ROM code coverage under emulation |
 | `diag/` | Diagnostic ROM source ([docs/DIAG_ROM.md](docs/DIAG_ROM.md)) |
@@ -66,6 +68,10 @@ The diagnostic ROM needs [LWTOOLS](http://www.lwtools.ca/) (`lwasm`, tested with
 Anything that writes to a real meter (POKE, SP_POKE, SP_CALL, CAL, cal-RAM writes) can destroy
 the calibration constants, which can only be restored by a full recalibration. Test in the
 emulator first, and back up your cal RAM before touching hardware.
+
+The diagnostic ROM's cal **backup** (HP-IB mode, LOCAL in its `PRESS KEYS` window) only reads.
+Its cal **restore** (`CALEN`/`CALREC`, ENT on the meter to allow it) writes the protected cal RAM
+and has so far been proven **in the emulator only**.
 
 Some docs refer to notes (FINDINGS.md, CALIBRATION.md, FREE_SPACE.md) kept in a separate
 private research repo.

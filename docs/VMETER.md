@@ -15,7 +15,9 @@ python3 tools/vmeter.py --cal-bin 3457ACalram_xxx.bin --prologix     # your mete
 python3 tools/vmeter.py --nvram build/vm_nv.bin          # battery RAM kept between sessions
 python3 tools/vmeter.py --rom build/dispx.bin            # a patched ROM image
 ```
-Options: `--blank-cal`, `--line-hz 50|60`, `--fast-conv` (20 ms conversions), `--addr`,
+Options: `--blank-cal`, `--line-hz 50|60`, `--fast-conv` (20 ms conversions), `--wide`
+(keyboard beside the display keys, as on the real meter; the default stacks it below so the
+window fits a laptop screen), `--addr`,
 `--host`. Only tkinter (stdlib) is needed. Nothing here touches a real meter.
 
 Speed: about 0.7-0.8× real time with the window open (the 6809 core is pure Python).
@@ -64,6 +66,18 @@ OFFSET COMP = OCOMP, AUTO ZERO = AZERO.
 
 PC keyboard: digits `. - , e`, Enter, BackSpace, Shift (= SHIFT key), ↑/↓ range,
 ←/→ scroll, Esc = LOCAL, F1-F6 = DCV ACV OHM DCI ACI FREQ (when no entry box has focus).
+
+The LCD is drawn from `Lcd.committed` (`tools/display3457.py`), a snapshot taken each time
+PWO falls at the end of a display transaction. It never draws the live registers: the GUI polls
+from another thread and would catch frames half sent. Committing on `C8` isn't enough either,
+because HP's normal update (`DISP_DUMP` `$7392`) sends `FC FD B8 C8` and only then the changed
+registers. In emulation about a fifth of the frames sent during boot leave the live registers
+different from the last complete frame.
+
+Character code `$3A` (`:` in the HP-41 set) is drawn with all 14 segments lit. It is the code
+HP's boot sequence sends to all 12 positions for its power-on all-segments frame (blank,
+all `$3A`, blank, ` ADDRESS= 0 `). That it lights every segment on real glass is
+**(verify)** (see docs/DIAG_ROM.md, stage 9).
 
 Like the real meter, the keys are **locked out in remote**. After any HP-IB command, press
 LOCAL (or send `++loc`).

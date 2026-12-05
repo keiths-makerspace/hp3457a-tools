@@ -40,7 +40,7 @@ Speed: roughly real time (about 1.9 MHz-equivalent on a desktop PC; the real E c
 | UART HD6402 (U616) | `$00` RBR, `$08` TBR, `$10` status (b7 DR, b6 TBRE, b5 OE, b4 FE, b3 PE), `$18` DRR; 117 E-cycles per byte (11 bits at 187.5 kbit/s) | schematic + firmware |
 | 8291A (U614) | `$20-$27`, INT → IRQ; holdoff, BI/BO/END/DEC/GET, ADSC/REM, BOUT held until talk-addressed | schematic + firmware; register bit layout from the 8291A datasheet as recalled **(verify against the datasheet)** |
 | FIRQ | external trigger; ack by writing `$28` (CXTRIG) | firmware (C9BA) |
-| NMI | every 65,536 E-cycles (32.768 ms), gated by OUT1 bit 0 (MASK\*) | 66501 schematic (U514/U515), assumed the same on 66511 **(verify)** |
+| NMI | 65,536 E-cycles (32.768 ms) after the last OTL kick or reset, then every 65,536 while nothing kicks; gated by OUT1 bit 0 (MASK\*). **A kick restarts it** | 66501 schematic and theory (U514/U515 reset by INOP activity). The restart is shown on both meters (2026-12-05: a ROM kicking every few µs got no NMI); the free-running period without kicks is **(verify)** |
 | Watchdog | reset after 2^20 E-cycles (524 ms) without a **rising edge** of OUT2 bit 7 (OTL\*) | 66501 schematic + firmware behaviour **(edge sensitivity inferred)** |
 | Cal-RAM lock | protected `$0040-$01FF`; a hardware reset arms it; the first CALREQ (`$30`) access opens NVE; the next OTL rising edge (or 4.096 ms) closes it | **inferred** (see below) |
 | IN1 `$38` | b0-5 keyboard rows (active low), b6 JM621 (KEY position follows column O6 = OUT1 b0), b7 line frequency square wave | schematic |
@@ -168,7 +168,9 @@ python3 tools/prologix_server.py --rom build/dispx.bin --nvram build/nv.bin -v
 - The external trigger and the VMCMPLT output aren't exercised.
 - Annunciator bits are mapped to firmware conditions (docs/DISPLAY.md); legends on glass unverified.
 - B8/C8 display instructions are recorded but not interpreted. Frames now also end at PWO falling;
-  the LCD model ignores frames after a select other than `FD` (verify on real glass).
+  the LCD model ignores frames after a select other than `FD` (verify on real glass). `lcd.history`
+  still records at `C8` and `BC`, so it can hold a frame whose registers were only partly sent;
+  `lcd.committed` (taken at PWO falling) is the complete frame, and the virtual meter draws that.
 
 ## Fault injection (`tools/faultpanel.py`, the virtual meter's "Fault injection" tab)
 

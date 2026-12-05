@@ -5,6 +5,7 @@ Run:  python -m unittest tests.test_diag -v      (~1.5 min; skipped if lwasm isn
 """
 import os
 import random
+import re
 import sys
 import tempfile
 import unittest
@@ -20,17 +21,18 @@ REFRESH = [0xFC, 0xB8, 0x0A, 0x1A, 0xBC, 0x2A, 0xC8]
 # regular expressions: the NMI and line readings vary by a count of the timing loop
 PASS_SEQ = ["HP3457A DIAG", "ROM CHECKSUM", "ROM OK      ", "RAM DATA BUS", "RAM ADDR BUS",
             "RAM CELLS   ", "RAM OK      ", "CAL RAM     ", "CAL RAM OK  ", "NMI AND LINE",
-            r"NMI 32\.8[3-6]\dMS", r"LINE (59\.9\d|60\.0\d)HZ", "LINK TEST   ", "A/D RESET OK",
+            r"NMI 32\.8[4-8]\dMS", r"LINE (59\.9\d|60\.0\d)HZ", "LINK TEST   ", "A/D RESET OK",
             "ECHO OK     ", "WATCHDOG    ", r"WDOG  52[4-7]MS ", "HPIB U614   ",
             "HPIB U614 OK", "KEYBOARD    ", "NO KEY STUCK", "JUMPER NORM ", "PRESS KEYS  ",
             "DISPLAY TEST"]
-NMI_OK = r"NMI 32\.8[3-6]\dMS"
+NMI_OK = r"NMI 32\.8[4-8]\dMS"
 LINE60 = r"LINE (59\.9\d|60\.0\d)HZ"
 SCRATCH = range(0x0200, 0x0223)          # HP PAD: stage 5-6 variables, RAM message buffer
 WORK = (set(range(0x029F, 0x02F0))      # stages 3-4: buffer, lists, counters (HP data stack)
         | set(range(0x0270, 0x0288))      # stage 4: NMI stack frames (HP return stack)
         | set(range(0x02F1, 0x02FF))      # stages 7-9 variables (HP display buffer)
         | set(range(0x0289, 0x0296))      # stage 10 variables (HP data stack)
+        | set(range(0x0223, 0x026B))      # error log for the end-of-pass review (HP return stack)
         | {0x03D0})                       # stage 10: the HP link state STAT (emulator hint)
 
 
@@ -103,6 +105,7 @@ class TestDiag(unittest.TestCase):
     def test_message_table(self):
         lo, hi = self.syms["msgtab"], self.syms["msgtabend"]
         self.assertEqual((hi - lo) % 14, 0)
+        self.assertLess((hi - lo) // 14, 0xF0)                    # ELTBASE: log codes above
         for a in range(lo, hi, 14):
             e = self.img[a:a + 14]
             self.assertEqual(e[0], 0, hex(a))                       # sentinel
@@ -200,14 +203,14 @@ class TestDiag(unittest.TestCase):
             b.mem[0x0056 + 3] ^= 0x10          # DCV 3 V record
             b.mem[0x0154 + 1] ^= 0x01          # OHMF 30 kohm record
             b.mem[0x0194] ^= 0x01              # trim complement
-        out = self.cal_messages(prep, 44)
+        out = self.cal_messages(prep, 56)
         self.assertEqual([t for t, _ in out[:4]], ["CAL BAD   03", "CAL DCV 3V  ",
                                                    "CAL OHMF 30K", "CAL TRIM    "])
         self.assertTrue(all(a & 2 for _, a in out[:4]))                    # ERR lit
         self.assertIn(("CAL ERRORS  ", 2), out)                            # end of the pass
 
     def test_cal_lost(self):
-        out = self.cal_messages(None, 40)       # random RAM: battery lost
+        out = self.cal_messages(None, 52)       # random RAM: battery lost
         self.assertEqual(out[0], ("CAL RAM LOST", 2))
         self.assertIn(("CAL ERRORS  ", 2), out)
 
@@ -330,9 +333,12 @@ class TestDiag(unittest.TestCase):
         self.assertEqual(tx[2], ("SLOW EDGE TX", 2))
 
     def test_link_noise(self):
+        def noisy(b, d):
+            setattr(b.link, d, "noise")
+            b.link.rng = random.Random(1)       # fixed: unseeded noise sometimes hit the reset reply
         for d in ("to_main", "to_adc"):
             with self.subTest(d):
-                out = self.link_messages(lambda b: setattr(b.link, d, "noise"), 3)
+                out = self.link_messages(lambda b: noisy(b, d), 3)
                 self.assertEqual(out[0], ("A/D RESET OK", 0))
                 self.assertEqual(out[2], ("LINK NOISY  ", 2))
 
@@ -397,7 +403,8 @@ class TestDiag(unittest.TestCase):
 
     def test_kick_interval(self):
         """Apart from the deliberate stage-6 gap, the watchdog is kicked at least every 25 ms,
-        except for one NMI tick (32.8 ms, HP's own kick interval) while timing it."""
+        except while timing the NMI tick (32.8 ms, HP's own kick interval): a kick restarts the
+        tick, so stage 4 waits without kicking and the NMI handler kicks, as HP's does."""
         from emu3457 import Board
         from coverage import make_valid
         b = Board(self.out["bin"])
@@ -537,6 +544,74 @@ class TestDiag(unittest.TestCase):
         self.assertEqual(len([1 for k, _ in want if k == "rx"]), 243)
         self.assertEqual(got, want)
 
+    # ---- error log and end-of-pass review ----------------------------------------------
+    def test_error_review(self):
+        """Errors stay 2 s and are logged: a ROM message (NO NMI TICK), a RAM-buffer one (the
+        line frequency of a fast crystal) and U614 NO RESP. At the end of the pass,
+        SHIFT=REVIEW; SHIFT, DOWN, UP step through them; SHIFT ends the review."""
+        import display3457
+        from coverage import make_valid
+        from emu3457 import Board, E_HZ
+        b = Board(self.out["bin"])
+        make_valid(b.mem)
+        b.nmi_dead = True
+        b.line_half = int(b.line_half * 1.03)
+        b.gpib_dead = True
+        dec, lcd = display3457.attach(b)
+        b.power_on()
+
+        def texts(n0=0):
+            out = []
+            for _, t, a in lcd.history[n0:]:
+                if not out or out[-1] != (t, a):
+                    out.append((t, a))
+            return out
+
+        def shown_for(text):
+            cs = [c for c, t, _ in lcd.history]
+            i = next(k for k, (_, t, _) in enumerate(lcd.history) if t == text)
+            j = next(k for k in range(i, len(cs)) if lcd.history[k][1] != text)
+            return (cs[j] - cs[i]) / E_HZ
+        b.run(seconds=90, until=lambda bd: any(t == "SHIFT=REVIEW" for _, t, _ in lcd.history))
+        self.assertAlmostEqual(shown_for("NO NMI TICK "), 2.0, delta=0.15)
+        self.assertAlmostEqual(shown_for("U614 NO RESP"), 2.0, delta=0.15)
+        self.assertEqual(b.mem[0x0223], 3)                      # ELCNT: three errors logged
+        n0 = len(lcd.history)
+        b.run(seconds=0.5)
+        b.press_key(2, 1)                                       # SHIFT
+        b.run(seconds=1.0)
+        b.press_key(2, 2)                                       # DOWN
+        b.run(seconds=1.0)
+        b.press_key(2, 2)                                       # DOWN
+        b.run(seconds=1.0)
+        b.press_key(2, 2)                                       # DOWN: wraps to the first
+        b.run(seconds=1.0)
+        b.press_key(2, 3)                                       # UP: back to the last
+        b.run(seconds=1.0)
+        b.press_key(2, 1)                                       # SHIFT: done
+        b.run(seconds=2.0)
+        out = texts(n0)
+        got = [x for x in out if x[0].startswith("ERR ") or x[1] == 2]
+        self.assertEqual([t for t, _ in got[:2]], ["ERR 01 OF 03", "NO NMI TICK "])
+        self.assertEqual(got[1][1], 2)                          # ERR lit
+        self.assertEqual(got[2][0], "ERR 02 OF 03")
+        self.assertRegex(got[3][0], r"LINE 58\.[1-3]\dHZ")
+        self.assertEqual(got[3][1], 2)
+        self.assertEqual([t for t, _ in got[4:10]], ["ERR 03 OF 03", "U614 NO RESP",
+                                                     "ERR 01 OF 03", "NO NMI TICK ",
+                                                     "ERR 03 OF 03", "U614 NO RESP"])
+        last = max(i for i, x in enumerate(out) if x[0] == "U614 NO RESP")   # on to the next pass
+        self.assertTrue(any(re.match(r"PASS    0001|HP3457A DIAG", t) for t, _ in out[last + 1:]),
+                        out[last + 1:])
+        self.assertEqual(b.mem[0x0223], 0)                      # log cleared for the next pass
+        self.assert_only_wdog_test_resets(b, lcd)
+
+    def test_no_review_offer_without_errors(self):
+        b, dec, lcd, before, msgs = self.run_diag(40)
+        texts = [t for t, _ in msgs]
+        self.assertIn("ALL PASSED  ", texts)
+        self.assertNotIn("SHIFT=REVIEW", texts)
+
     # ---- stages 7-9 ---------------------------------------------------------------------
     def late_messages(self, setup=None, seconds=34, press=None):
         """Committed LCD snapshots from "HPIB U614" on (raw display-walk frames included)."""
@@ -591,12 +666,12 @@ class TestDiag(unittest.TestCase):
         walk = out[i + 1:i + 1 + 1 + 12 + 12]
         allon = walk[0]
         self.assertEqual(allon[1], 0x0FFF)                           # every annunciator
-        self.assertEqual(len(allon[0]), 24)                          # 12 characters + punctuation
+        # code $3A (the HP power-on all-segments frame; decoded ':') + comma, not $7F ('?')
+        self.assertEqual(allon[0], ":," * 12)
         for k in range(12):                                          # one position at a time
             text, ann = walk[1 + k]
             self.assertEqual(ann, 0)
-            self.assertNotEqual(text.split()[0], "")
-            self.assertEqual(len(text) - len(text.lstrip(" ")), k, (k, text))
+            self.assertEqual(text, " " * k + ":," + " " * (11 - k), k)
         anns = [a for _, a in walk[13:25]]
         self.assertEqual(anns, [1 << k for k in range(11, -1, -1)])  # SMPL ... SHIFT
         self.assertTrue(all(t.strip() == "" for t, _ in walk[13:25]))

@@ -6,7 +6,7 @@ you press keys).
 
     python3 tools/vmeter.py [--blank-cal | --cal-bin dump.bin] [--nvram build/nv.bin] [--faults]
                             [--rom build/dispx.bin] [--prologix [PORT]] [--addr 22]
-                            [--dcv 1.2345] [--noise 2] [--line-hz 60] [--fast-conv]
+                            [--dcv 1.2345] [--noise 2] [--line-hz 60] [--fast-conv] [--wide]
 
 Keyboard: digits . - , e  Enter  BackSpace  Shift (SHIFT key)  Up/Down (range)
           Left/Right (scroll)  F1-F6 DCV ACV OHM DCI ACI FREQ  Esc (LOCAL)
@@ -43,9 +43,8 @@ FUNCTION_KEYS = [((0, 3), "DCV", ""), ((0, 2), "ACV", "ACDCV"), ((0, 6), "OHM", 
 CONTROL_KEYS = [((2, 3), "▲", "AUTO"), ((2, 2), "▼", "HOLD"),
                 ((2, 6), "◄", "TEST"), ((2, 7), "►", "RESET"), ((2, 0), "LOCAL", "ADRS")]
 SHIFT_KEY = (2, 1)
-# Legends as on the real panel (operating manual fig. 1-7); groups CONFIGURATION, TRIGGER,
-# INPUT/SCANNER, READING MEMORY + STATE.
-GROUPS = ["CONFIGURATION", "TRIGGER", "INPUT / SCANNER", "READING MEMORY      STATE"]
+# Legends as on the real panel (operating manual fig. 1-7). The group boxes and lines
+# (CONFIGURATION, TRIGGER, ... MATH) are drawn by App._keyboard.
 GRID = [
     [((3, 1), "NPLC", "A"), ((3, 6), "AUTO\nCAL", "B"), ((3, 5), "OFFSET\nCOMP", "C"),
      ((3, 2), "AUTO\nZERO", "D"),
@@ -95,6 +94,10 @@ GLYPHS = {
     "#": "bcdghjm", "%": "cfghjklm", "&": "adegikn", "!": "bc", ",": "l", ".": "", ":": "",
     ";": "l",
 }
+# Code $3A (A=$A, B=$F, C=0; ':' in the HP-41 set) is the one HP's boot sequence sends to every
+# position for its power-on all-segments frame, so draw it with all 14 segments. Not yet seen
+# on a real meter's glass (verify; docs/DIAG_ROM.md stage 9).
+ALL_SEGS_CODE = 0x3A
 
 
 def key_names():
@@ -254,8 +257,10 @@ class LcdView(tk.Canvas):
             return
         self.state = st
         for (code, punct), (segs, dot, tail, col) in zip(cells, self.items):
-            ch = display3457.CHARSET[code & 0x3F]
-            on = GLYPHS.get(ch, "adgh")
+            if code == ALL_SEGS_CODE:
+                on = SEGS
+            else:
+                on = GLYPHS.get(display3457.CHARSET[code & 0x3F], "adgh")
             for s, item in segs.items():
                 self._set(item, s in on)
             self._set(dot, punct in (1, 3))
@@ -269,10 +274,12 @@ class LcdView(tk.Canvas):
 class Key(tk.Frame):
     """One key: shifted legend above (blue), cap below. Press/release go to the matrix."""
 
-    def __init__(self, master, app, pos, label, shifted, width=7, cap="#efece4", fg="#222"):
+    def __init__(self, master, app, pos, label, shifted, width=7, cap="#efece4", fg="#222",
+                 anchor="center"):
         super().__init__(master, bg=app.PANEL)
+        # menu letters sit at the key's top left on the panel, other legends centred
         tk.Label(self, text=shifted, fg=app.LEGEND, bg=app.PANEL,
-                 font=("Segoe UI", 7, "bold")).pack()
+                 font=("Segoe UI", 7, "bold")).pack(anchor=anchor, padx=(1 if anchor == "w" else 0))
         self.cap = tk.Label(self, text=label, width=width, height=2, bg=cap, fg=fg,
                             relief=tk.RAISED, bd=2, font=("Segoe UI", 9, "bold"))
         self.cap.pack(padx=3, pady=(0, 4))
@@ -281,57 +288,69 @@ class Key(tk.Frame):
         app.caps[pos] = self.cap
 
 
+class GroupLine(tk.Canvas):
+    """A panel group marking: a horizontal line with a centred title that breaks it, and
+    hooked ends. hooks="down" for a line above its keys, "up" for one below them. full=True
+    runs the hooks to the canvas edge, to join a box's 1-pixel side frames (box corners)."""
+    H = 15
+
+    def __init__(self, master, app, text="", hooks="down", full=False):
+        # width=1: let the keys set the column widths (a Canvas asks for ~380 px by default)
+        super().__init__(master, width=1, height=self.H, bg=app.PANEL, highlightthickness=0,
+                         bd=0)
+        self.text, self.hooks, self.full, self.fg = text, hooks, full, app.GROUPFG
+        self.bind("<Configure>", self._draw)
+
+    def _draw(self, e=None):
+        self.delete("all")
+        w, h = self.winfo_width(), self.H
+        y = h // 2
+        x0, x1 = (0, w - 1) if self.full else (6, w - 7)
+        if self.hooks == "down":
+            ya, yb = y, (h if self.full else y + 5)
+        else:
+            ya, yb = (0 if self.full else y - 5), y
+        self.create_line(x0, y, x1, y, fill=self.fg)
+        self.create_line(x0, ya, x0, yb, fill=self.fg)
+        self.create_line(x1, ya, x1, yb, fill=self.fg)
+        if self.text:
+            t = self.create_text(w // 2, y, text=self.text, fill=self.fg,
+                                 font=("Segoe UI", 7, "bold"))
+            bx0, by0, bx1, by1 = self.bbox(t)
+            self.tag_lower(self.create_rectangle(bx0 - 4, by0, bx1 + 4, by1,
+                                                 fill=self["bg"], width=0), t)
+
+
 class App:
     PANEL = "#d9d7cf"              # colours from the front-panel photo (docs/photos/3457a.jpg)
     LEGEND = "#3a8fd6"
     GROUPFG = "#55554f"
 
-    def __init__(self, root, meter, vi, nvram=None, faults_first=False):
+    def __init__(self, root, meter, vi, nvram=None, faults_first=False, wide=False):
         self.root, self.m, self.vi, self.nvram = root, meter, vi, nvram
         self._ticks = 0
         self.caps = {}
         self.down = set()
         root.title("Virtual HP 3457A (emulated ROM 03457-88810)")
         root.configure(bg=self.PANEL)
-        left = tk.Frame(root, bg=self.PANEL)
-        left.grid(row=0, column=0, padx=10, pady=10, sticky="n")
+        panel = tk.Frame(root, bg=self.PANEL)
+        panel.grid(row=0, column=0, padx=10, pady=10, sticky="n")
+        left = tk.Frame(panel, bg=self.PANEL)
+        left.pack(side=tk.LEFT if wide else tk.TOP, anchor="n")
         self.lcd = LcdView(left)
         self.lcd.pack(pady=(0, 10))
 
-        row = tk.Frame(left, bg=self.PANEL)
-        row.pack(fill=tk.X)
-        tk.Label(row, text="FUNCTION", fg=self.GROUPFG, bg=self.PANEL,
-                 font=("Segoe UI", 7)).pack(anchor="w")
-        for pos, lab, sh in FUNCTION_KEYS:
-            Key(row, self, pos, lab, sh).pack(side=tk.LEFT)
-        tk.Label(left, text="RANGE", fg=self.GROUPFG, bg=self.PANEL,
-                 font=("Segoe UI", 7)).pack(anchor="w", padx=40, pady=(4, 0))
-        row = tk.Frame(left, bg=self.PANEL)
-        row.pack(fill=tk.X)
-        for pos, lab, sh in CONTROL_KEYS:
-            Key(row, self, pos, lab, sh).pack(side=tk.LEFT)
-        Key(row, self, SHIFT_KEY, "", "", cap="#8ec3e6", fg="white").pack(side=tk.LEFT)
-        lab = tk.Frame(left, bg=self.PANEL)
-        lab.pack(fill=tk.X)
-        tk.Label(lab, text="SCROLL", fg=self.GROUPFG, bg=self.PANEL, width=18,
-                 font=("Segoe UI", 7)).pack(side=tk.LEFT)
-        tk.Label(lab, text="DISPLAY", fg=self.GROUPFG, bg=self.PANEL, width=18,
-                 font=("Segoe UI", 7)).pack(side=tk.LEFT)
-        grid = tk.Frame(left, bg=self.PANEL)
-        grid.pack(pady=(8, 0))
-        for r, keys in enumerate(GRID):
-            tk.Label(grid, text=GROUPS[r], fg=self.GROUPFG, bg=self.PANEL,
-                     font=("Segoe UI", 7)).grid(row=2 * r, column=0, columnspan=4, sticky="w")
-            if r == 0:
-                tk.Label(grid, text="MATH", fg=self.GROUPFG, bg=self.PANEL,
-                         font=("Segoe UI", 7)).grid(row=0, column=5, columnspan=3)
-            for c, (pos, lab, sh) in enumerate(keys):
-                digit = 4 <= c <= 6
-                Key(grid, self, pos, lab, sh, width=6 if digit else 7,
-                    cap="#f3f1ea" if digit else "#efece4").grid(row=2 * r + 1,
-                                                               column=c + (c >= 4) + (c >= 7))
-            tk.Frame(grid, width=10, bg=self.PANEL).grid(row=2 * r + 1, column=4)
-            tk.Frame(grid, width=10, bg=self.PANEL).grid(row=2 * r + 1, column=8)
+        self._display_keys(left)
+        # the real panel has a seam between the display half and the keyboard half: across
+        # it in the default stacked layout (fits laptop screens), upright with --wide
+        if wide:
+            tk.Frame(panel, width=2, bd=1, relief=tk.SUNKEN, bg=self.PANEL).pack(
+                side=tk.LEFT, fill=tk.Y, padx=12)
+            self._keyboard(panel, side=tk.LEFT)
+        else:
+            tk.Frame(panel, height=2, bd=1, relief=tk.SUNKEN, bg=self.PANEL).pack(
+                fill=tk.X, pady=(10, 8))
+            self._keyboard(panel)
 
         nb = ttk.Notebook(root)
         nb.grid(row=0, column=1, padx=(0, 10), pady=10, sticky="n")
@@ -349,6 +368,53 @@ class App:
         root.bind("<KeyRelease>", self._kb_up)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._tick()
+
+    # ---- front panel keys (layout and group markings from docs/photos/3457a.jpg) -------
+    def _display_keys(self, parent):
+        """Function row; RANGE over the first two arrows; SCROLL under them, DISPLAY under
+        the next two (as on the panel)."""
+        g = tk.Frame(parent, bg=self.PANEL)
+        g.pack(anchor="w")
+        for c, (pos, lab, sh) in enumerate(FUNCTION_KEYS):
+            Key(g, self, pos, lab, sh).grid(row=0, column=c)
+        GroupLine(g, self, "RANGE", "down").grid(row=1, column=0, columnspan=2, sticky="ew")
+        for c, (pos, lab, sh) in enumerate(CONTROL_KEYS):
+            Key(g, self, pos, lab, sh).grid(row=2, column=c)
+        Key(g, self, SHIFT_KEY, "", "", cap="#8ec3e6", fg="white").grid(row=2, column=5)
+        GroupLine(g, self, "SCROLL", "up").grid(row=3, column=0, columnspan=2, sticky="ew")
+        GroupLine(g, self, "DISPLAY", "up").grid(row=3, column=2, columnspan=2, sticky="ew")
+
+    def _keyboard(self, parent, side=tk.TOP):
+        """Menu keys boxed as CONFIGURATION, with TRIGGER, INPUT/SCANNER, READING MEMORY and
+        STATE lines inside; the digits boxed as MATH; E, -, BACK SPACE and ENT outside.
+        Grid columns: 0/5 CONFIGURATION sides, 1-4 menu keys, 7/11 MATH sides, 8-10 digits,
+        13 the unboxed column. Rows: 0 box tops, 1/3/5/7 keys, 2/4/6 group lines, 8 bottoms."""
+        g = tk.Frame(parent, bg=self.PANEL)
+        g.pack(side=side, anchor="nw")
+        g.columnconfigure(6, minsize=16)
+        g.columnconfigure(12, minsize=8)
+        for c0, c1, title in ((0, 5, "CONFIGURATION"), (7, 11, "MATH")):
+            GroupLine(g, self, title, "down", full=True).grid(
+                row=0, column=c0, columnspan=c1 - c0 + 1, sticky="ew")
+            GroupLine(g, self, "", "up", full=True).grid(
+                row=8, column=c0, columnspan=c1 - c0 + 1, sticky="ew")
+            for c in (c0, c1):
+                tk.Frame(g, width=1, bg=self.GROUPFG).grid(row=1, column=c, rowspan=7,
+                                                           sticky="ns")
+        for row, c0, span, title in ((2, 1, 4, "TRIGGER"), (4, 1, 3, "INPUT/SCANNER"),
+                                     (6, 1, 2, "READING MEMORY"), (6, 3, 2, "STATE")):
+            GroupLine(g, self, title, "down").grid(row=row, column=c0, columnspan=span,
+                                                   sticky="ew")
+        for r, keys in enumerate(GRID):
+            for c, (pos, lab, sh) in enumerate(keys):
+                if c < 4:
+                    Key(g, self, pos, lab, sh, anchor="w").grid(row=2 * r + 1, column=c + 1,
+                                                                padx=2)
+                elif c < 7:
+                    Key(g, self, pos, lab, sh, width=6, cap="#f3f1ea").grid(
+                        row=2 * r + 1, column=c + 4, padx=2)
+                else:
+                    Key(g, self, pos, lab, sh).grid(row=2 * r + 1, column=13)
 
     # ---- input terminals panel ------------------------------------------------------
     def _inputs(self, root):
@@ -481,7 +547,8 @@ class App:
 
     # ---- periodic refresh -------------------------------------------------------------------
     def _tick(self):
-        self.lcd.show(self.m.lcd.cells(), self.m.lcd.annun)
+        # the frame committed at the last PWO fall: the live registers are often half-sent
+        self.lcd.show(*self.m.lcd.committed)
         b = self.m.b
         mem = b.mem
         kind = kind_of(mem[0x0342])
@@ -546,6 +613,9 @@ def main():
                     help="open the fault-injection tab first (default when --rom isn't the HP ROM)")
     ap.add_argument("--fast-conv", action="store_true",
                     help="20 ms conversions instead of NPLC-based timing")
+    ap.add_argument("--wide", action="store_true",
+                    help="keyboard beside the display keys, as on the real meter (needs a wide "
+                         "screen; default: stacked, fits a laptop)")
     a = ap.parse_args()
 
     sys.setswitchinterval(0.001)        # GUI responsiveness next to the CPU-bound emulator
@@ -562,8 +632,11 @@ def main():
     meter = Meter(b, lcd, prologix=a.prologix, host=a.host, addr=a.addr)
     root = tk.Tk()
     App(root, meter, vi, nvram=a.nvram,
-        faults_first=a.faults or os.path.abspath(a.rom) != os.path.abspath(DEFAULT_ROM))
-    meter.start()
+        faults_first=a.faults or os.path.abspath(a.rom) != os.path.abspath(DEFAULT_ROM),
+        wide=a.wide)
+    # Start the CPU only once the window is drawn and Tk is idle: started earlier, the ROM ran
+    # while the GUI was still building and keys did nothing for the first seconds.
+    root.after_idle(lambda: root.after(300, meter.start))
     root.mainloop()
     meter.stopping = True
 

@@ -58,11 +58,33 @@ def checksum(block):
     return (~sum(block[:-1])) & 0xFF
 
 
+TRAILER_MAGIC = b"3457CAL\0"
+
+
+def trailer(d):
+    """The calxfer trailer after the 448 data bytes (docs/CAL_TRANSFER.md 5.1) as a dict, or
+    None if there is none. Raises ValueError if it is there but damaged."""
+    import zlib
+    t = bytes(d[448:])
+    if not t.startswith(TRAILER_MAGIC):
+        return None
+    n = int.from_bytes(t[10:12], "big")
+    if n < 72 or n != len(t):
+        raise ValueError(f"trailer length {n} doesn't match the file")
+    if zlib.crc32(t[:n - 4]) != int.from_bytes(t[n - 4:n], "big"):
+        raise ValueError("trailer checksum wrong: the file is damaged")
+    if zlib.crc32(bytes(d[:448])) != int.from_bytes(t[12:16], "big"):
+        raise ValueError("data checksum wrong: the cal data in the file is damaged")
+    return {"version": t[8], "flags": t[9], "written": t[16:36].decode("ascii", "replace"),
+            "label": t[36:68].split(b"\0")[0].decode("ascii", "replace")}
+
+
 def load(path_or_bytes):
-    """Return a 512-byte view addressed 0x0000-0x01FF (bytes below 0x40 are zero)."""
+    """Return a 512-byte view addressed 0x0000-0x01FF (bytes below 0x40 are zero). Accepts
+    448 bytes (WinGPIB), 448 + a calxfer trailer (its CRCs checked), 512 or 8 KB."""
     d = path_or_bytes if isinstance(path_or_bytes, (bytes, bytearray)) else open(path_or_bytes, "rb").read()
-    if len(d) == 448:
-        return bytes(0x40) + bytes(d)
+    if len(d) == 448 or (len(d) > 448 and trailer(d) is not None):
+        return bytes(0x40) + bytes(d[:448])
     if len(d) >= 0x200:
         return bytes(d[:0x200])
     raise ValueError(f"unexpected image size {len(d)} (want 448, 512 or 8192 bytes)")

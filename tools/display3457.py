@@ -17,7 +17,11 @@ Layer B - Lcd: interprets frames like the HP-41 LCD driver, as used by this firm
   1A + 48 bits      register B: 12 high nibbles
   2A + 48 bits      register C: 12 nibbles of which bit 0 is used (character bit 6)
   BC + 12 bits      annunciators (byte from $030A, then nibble from $0309)
-  B8 / C8           bracket an update; C8 is used as the 'commit' point for snapshots
+  B8 / C8           sent at the start of an update; C8 also records a history entry
+PWO falling ends a transaction. Only then are the registers whole: HP's normal update
+(DISP_DUMP $7392) sends FC FD B8 C8 and then the changed registers, so C8 comes before them.
+Lcd.committed is the (cells, annunciators) snapshot taken at each PWO fall; a viewer polling
+from another thread should draw that, not the live registers.
 Character code = (C & 1) << 6 | (B & 3) << 4 | A, HP-41 set (0x00-0x1F = @A-Z[\\]^_ ,
 0x20-0x3F = ' '..'?'); punctuation = (B >> 2) & 3: 1 '.', 2 ':', 3 ','. This follows Ian
 Johnston's TFT display firmware, which runs on real meters (glyphs for codes >= 0x40: verify).
@@ -36,6 +40,7 @@ class BusDecoder:
         self.frames = []            # (cycle, instr, ina_bits)
         self.events = []            # (cycle, 'PWO', level)
         self.listeners = []
+        self.pwo_listeners = []     # f(cycle, level) on every PWO edge, after any flush
 
     def out2(self, cycle, v):
         p = self.prev
@@ -44,6 +49,8 @@ class BusDecoder:
             self.events.append((cycle, "PWO", v & 1))
             if not v & 1:                       # PWO falling = end of transaction (ROM 7304)
                 self.flush(cycle)
+            for f in self.pwo_listeners:
+                f(cycle, v & 1)
         if not (v & 0x04 and not p & 0x04):        # PHI2 rising edge only
             return
         sync, isa, ina = v & 0x10, v & 0x20, v & 0x08
@@ -94,6 +101,15 @@ class Lcd:
         self.history = []           # (cycle, text) whenever the text changes
         self.unknown = {}
         self.ignored = 0
+        self.committed = (tuple(self.cells()), 0)   # last complete frame (set at PWO fall)
+        self.commits = 0
+
+    def pwo(self, cycle, level):
+        """BusDecoder.pwo_listeners callback: snapshot the registers when a transaction
+        ends, as one tuple assignment so a reader in another thread never sees half of it."""
+        if not level:
+            self.committed = (tuple(self.cells()), self.annun)
+            self.commits += 1
 
     def frame(self, cycle, instr, bits):
         if instr == 0xFC:
@@ -114,7 +130,7 @@ class Lcd:
                 self.annun = sum(b << i for i, b in enumerate(bits[:12]))
                 self._changed(cycle)
             return
-        if instr == 0xC8:                           # end of an update: commit a snapshot
+        if instr == 0xC8:       # history entry (DISP_DUMP sends its registers after C8)
             self._changed(cycle)
         self.unknown[instr] = self.unknown.get(instr, 0) + 1
 
@@ -223,6 +239,7 @@ def attach(board):
     dec = BusDecoder()
     lcd = Lcd()
     dec.listeners.append(lcd.frame)
+    dec.pwo_listeners.append(lcd.pwo)
     board.out2_listeners.append(dec.out2)
     return dec, lcd
 

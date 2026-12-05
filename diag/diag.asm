@@ -14,7 +14,7 @@
 *      -> "CAL RAM OK", or "CAL BAD   nn" then each bad item ("CAL DCV 30MV"), or
 *         "CAL RAM LOST" when more than half are bad (battery). Does not halt.
 *   4  NMI tick period (E/65536 = 32.768 ms) and line frequency (IN1 b7, a reference
-*      independent of the crystal) -> "NMI 32.768MS", "LINE 60.00HZ", or "NO NMI TICK",
+*      independent of the crystal) -> "NMI 32.868MS", "LINE 60.00HZ", or "NO NMI TICK",
 *      "NO LINE SENS"; out of tolerance with ERR. Does not halt.
 *   5  cross-isolation link: U616 present, transmitter empties; reset the 8051 by holding
 *      TX low, its self-test byte; echo all 255 non-zero bytes and classify the errors
@@ -27,7 +27,10 @@
 *   8  keyboard: stuck keys named ("KEY STUCK" + "KEY NPLC"), row shorts, the security jumper
 *      ("JUMPER NORM"/"JUMPER KEY"); every pass a "PRESS KEYS" window naming each key
 *      (10 s on the first pass, 3 s later, 10 s again after each key; AUTO CAL also runs
-*      stage 10 on this pass)
+*      stage 10 on this pass; LOCAL enters HP-IB mode: "HPIB ADRS 22", a read-only cal
+*      backup over HP-IB with PEEK as WinGPIB uses it and CALDUMP?; CALEN (ENT on the meter)
+*      and CALREC write cal items, one watchdog-reset unlock cycle each (PROPOSAL: review
+*      before use on a meter); LOCAL again leaves it)
 *   9  first pass: display walk (all segments, each position, each annunciator) - by eye
 *  10  first pass, every 10th, and after AUTO CAL in the key window: the HP self-test's
 *      eight analog steps (TEST key), sent as
@@ -36,11 +39,15 @@
 *      "ACAL REQ'D" if the ACAL constants are invalid, "A/D NO ACK" / "A/D NO RDG" + step.
 *      Leaves the 8051 reset (power-on state). PROPOSAL: review before use on a meter.
 *   then "ALL PASSED" (or "CAL ERRORS" / "ERRORS FOUND") and "PASS    0001" (decimal count)
+*   Errors: every message with ERR lit stays 1 s longer and is logged (16 per pass). If the
+*   pass had any, "SHIFT=REVIEW" waits 10 s before the pass count: SHIFT shows "ERR 01 OF 05"
+*   and the error; DOWN/UP step through them, SHIFT (or 30 s without a key) continues.
 * Failures halt on the message with ERR lit.
 *
 * Rules (docs/DIAG_ROM.md): never touch $0030-$0037 (CALREQ); never write $0040-$01FF
 * (cal RAM). Every RAM byte tested is restored. Only $020F-$021C (the HP firmware's PAD,
-* rebuilt at every HP boot) is used as scratch, after it has passed.
+* rebuilt at every HP boot) is used as scratch, after it has passed. The error log uses
+* $0223-$026A (the bottom of the HP return stack, also rebuilt at boot).
 * No stack: S is loaded only as a link/data register. That arms NMI, but OUT1 = 0 keeps the
 * hardware NMI gate (MASK*) closed, so no NMI can occur.
 
@@ -105,6 +112,61 @@ RUNSIG  equ     $021F                   ; 2-byte signature: a pass is running
 STAGE   equ     $0221                   ; stage number of the running pass
 RUNMAGIC equ    $5AA5
 FIRST   equ     $0222                   ; 1 on the first pass after reset (stages 8-9 extras)
+* error log for the end-of-pass review: the unused bottom of the HP return stack
+* $0223-$026A (volatile, rebuilt at every HP boot; the diag stack only reaches down to $0270).
+* Every message shown with ERR lit is logged and stays 1 s longer. ROM messages are logged by
+* index; RAM-buffer messages ("LINE 58.26HZ") by a copy of their text, up to ELNTXT of them.
+ELCNT   equ     $0223                   ; errors shown this pass (stops at 255)
+ELOFF   equ     $0224                   ; non-zero: don't log (end of pass, review)
+ELNT    equ     $0225                   ; text slots used
+ELPOS   equ     $0226                   ; review: entry shown (0-based)
+ELPREV  equ     $0227                   ; review: a key was down at the last scan
+ELTIME  equ     $0228                   ; review: 16-bit count of 50 ms slots left
+ELN     equ     $022A                   ; review: entries in the list
+ELLIST  equ     $022B                   ; ELMAX entries: message index, or ELTBASE + text slot
+ELTXT   equ     $023B                   ; ELNTXT x 12 characters, ends $026A
+ELMAX   equ     16
+ELNTXT  equ     4
+ELTBASE equ     $F0                     ; message indices stay below this (164 messages)
+ELXTRA  equ     5                       ; extra time for a logged error: 1 s
+ELOFFER equ     200                     ; "SHIFT=REVIEW" waits 10 s (50 ms slots)
+ELIDLE  equ     600                     ; review ends after 30 s without a key
+KSHIFT  equ     (m_kshift-m_key0)/MSGLEN    ; key indices (row*8+col) of SHIFT, DOWN, UP
+KDOWN   equ     (m_kdown-m_key0)/MSGLEN
+KUP     equ     (m_kup-m_key0)/MSGLEN
+KLOCAL  equ     (m_klocal-m_key0)/MSGLEN    ; LOCAL in the PRESS KEYS window: HP-IB mode
+* HP-IB mode (docs/CAL_TRANSFER.md). Its variables use stage 5's area ($0200-$020C, free by
+* the key window), its command line stage 3's bad list and its reply stage 10's area: both
+* stages set theirs up again. The error log and WDSIG ($020D) are left alone.
+HPADR   equ     $0200                   ; bus address in use
+HISR    equ     $0201                   ; ISR1 bits seen (reading ISR1 clears them)
+HLLEN   equ     $0202                   ; characters in the command line
+HOMODE  equ     $0203                   ; reply: 0 none, 1 HOBUF, 2 CALDUMP? stream
+HOLEN   equ     $0204                   ; HOBUF: reply length
+HOPOS   equ     $0205                   ; 16-bit position in the reply
+HCRC    equ     $0207                   ; CRC-32 of the cal RAM, most significant byte first
+HKPREV  equ     $020B                   ; a key was down at the last scan
+HSCAN   equ     $020C                   ; loop turns left until the next key scan
+HLINE   equ     BADLIST                 ; command line (HLMAX characters + end mark)
+HLMAX   equ     39
+HOBUF   equ     $0288                   ; reply text, up to 20 characters
+HPADRV  equ     $0359                   ; HP firmware's HP-IB address, copy $035A, ~ at $035B
+HPDEF   equ     22                      ; HP's default address
+MAV     equ     $10                     ; status-byte bit set while a reply waits: HP's firmware
+                                        ; sets it too, and WinGPIB serial-polls for it
+* cal writes (CALEN / CALREC / CALDIS; PROPOSAL: review before use on a meter). Variables in
+* the stage 7-9 area, free in HP-IB mode (stages 7 and 9 set theirs up again)
+CWEN    equ     $02F5                   ; non-zero: ENT granted cal writes
+CWRES   equ     $02F6                   ; result to report after a failed write cycle
+CWSIG   equ     $02F7                   ; 32-bit signature: a write cycle is in progress
+HSAVS   equ     $02FB                   ; S kept across SHOW (which uses S as its link)
+CWMAG1  equ     $C3A5
+CWMAG2  equ     $5A3C
+KENT    equ     5*8+3                   ; key index (row*8+col) of ENT
+CALREQ  equ     $0030                   ; read ONLY in cwback, after the item is checked again
+CALPRB  equ     $01FD                   ; the HP ROM's lock probe byte (put back after probing)
+CALNUMA equ     $01FE                   ; CALNUM, 16 bits: the one item without a check
+CALDLEN equ     (CAL_HI+1-CAL_LO)*2     ; hex digits in a CALDUMP? reply: 896
 * stage 7-9 variables (HP display buffer $02F1-$02FF: volatile, rebuilt by the HP ROM)
 KCOL    equ     $02F1                   ; column being scanned
 KROW    equ     $02F2                   ; rows read (complemented: 1 = pressed)
@@ -138,7 +200,8 @@ STATH   equ     $03D0
 ACALT   equ     $050C                   ; 5 words: AC offset / AC converter readings
 ACALCK  equ     $0516                   ; complement of their byte sum
 ACALPP  equ     $0517                   ; ohms precharge, complement at $0519
-NMIWAIT equ     6000                    ; ~35-cycle loop with a kick: 0.1 s for the first tick
+NMIWAIT equ     12000                   ; 20-cycle loop, no kick: 0.12 s for the first tick
+* (3.7 ticks; with the NMI dead nothing kicks meanwhile, still far from the 524 ms watchdog)
 LTIMEOUT equ    5000                    ; 20-cycle loop: one period within 50 ms (> 20 Hz)
 LWAIT   equ     3000                    ; edge waits (with a kick): ~0.1 s
 
@@ -161,11 +224,20 @@ r@      ldy     #RAMMSG+11
 e@      lda     #PWO
         endm
 
-* show message index B and wait \1 x 0.2 s
+* after a refresh of message DP: log it if ERR is lit (and wait 1 s more). Uses A, B, X, Y, U
+* and S as the link (like REFRESH).
+ELOG    macro
+        leas    ret@,pcr
+        lbra    elog
+ret@    equ     *
+        endm
+
+* show message index B and wait \1 x 0.2 s (1 s more if it is an error)
 SHOWB   macro
         tfr     b,dp
         KICK
         REFRESH
+        ELOG
         WAIT    \1
         endm
 
@@ -351,13 +423,32 @@ STG     macro
         sta     >STAGE
         endm
 
-* show message \1 (index) and wait \2 x 0.2 s
+* SHOW from inside a subroutine: S is kept in HSAVS (SHOW uses S as its link)
+HSHOW   macro
+        sts     >HSAVS
+        SHOW    \1,\2
+        lds     >HSAVS
+        endm
+
+* show message \1 (index) and wait \2 x 0.2 s (1 s more if it is an error)
 SHOW    macro
         KICK
         lda     #\1
         tfr     a,dp
         REFRESH
+        ELOG
         WAIT    \2
+        endm
+
+* A (0-99) -> two ASCII digits at \1 and \1+1. Uses A, B.
+TWODIG  macro
+        ldb     #'0'-1
+t@      incb
+        suba    #10
+        bcc     t@
+        adda    #'0'+10
+        stb     \1
+        sta     \1+1
         endm
 
 * address-line test from base \1: for each line k, cells base and base^(1<<k) must be
@@ -458,11 +549,20 @@ reset   orcc    #$50                    ; no IRQ/FIRQ
         tfr     a,dp
         sta     >OUT1                   ; MASK* low: NMI gate closed
         sta     >OUT2
-        ldd     >WDSIG                  ; reset by the watchdog test? (reading RAM is safe
+        ldd     >CWSIG                  ; reset by a cal write cycle (HP-IB mode)? cwback
+        cmpd    #CWMAG1                 ; checks the item again before it touches anything
+        bne     rs1@
+        ldd     >CWSIG+2
+        cmpd    #CWMAG2
+        lbeq    cwback
+rs1@    ldd     >WDSIG                  ; reset by the watchdog test? (reading RAM is safe
         cmpd    #WDMAGIC                ; even if it's bad; it only decides where to go)
         lbeq    wdback                  ; (FIRST kept: it is the same pass)
         lda     #1                      ; first pass after a reset (RAM not yet tested:
         sta     >FIRST                  ; a write here is harmless, the cell test restores)
+        clr     >ELCNT                  ; new error log (RESTARTED below is its first entry)
+        clr     >ELNT
+        clr     >ELOFF
         ldd     >RUNSIG                 ; reset in the middle of a pass?
         cmpd    #RUNMAGIC
         lbne    loop
@@ -631,6 +731,10 @@ cend@   equ     *
         STG     4
 * The NMI needs a real stack: RAM has passed, and the HP return stack area is free. The
 * gate (OUT1 b0 = MASK*) is opened only for the measurement.
+* Every OTL kick restarts the counter chain that makes both the NMI tick and the watchdog
+* (the 66501 manual's U514/U515; the same on the 66511, shown by the first run of this ROM
+* on both meters, 2026-12-05). So nothing here kicks while it waits: the handler `nmih`
+* kicks, as HP's own handler does, and each tick comes 65536 cycles after the last kick.
         clr     >NWARN
         SHOW    M_TIMERS,1
         KICK
@@ -640,8 +744,7 @@ cend@   equ     *
         lda     #$01
         sta     >OUT1                   ; MASK* high: NMI gate open
         ldx     #0
-nw@     KICK                            ; wait for the first tick (untimed)
-        leax    1,x
+nw@     leax    1,x                     ; wait for the first tick (untimed, no kick: 20 cycles)
         cmpx    #NMIWAIT
         bhs     nmito@
         ldb     >NMICNT+1
@@ -658,11 +761,12 @@ nmigo@  clra
         KICK
         cmpx    #10000                  ; period beyond 65 ms: report as missing
         lbhs    nonmi@
-* cycles = 13 X + 44 (handler) + 12 (detection latency, centred), close to 65536, so the
-* arithmetic is 32-bit: us = cycles x 200 / EK5 = (2600 X + 11200) / EK5, rounded
+* cycles = 13 X + 58 (handler) + 12 (detection latency, centred), close to 65536 + 36 (the
+* handler's kick is 36 cycles after the tick), so the arithmetic is 32-bit:
+* us = cycles x 200 / EK5 = (2600 X + 14000) / EK5, rounded
         tfr     x,d
         MULDW   2600
-        ADDN    11200+EK5/2
+        ADDN    14000+EK5/2
         ldd     #EK5
         std     >DIVD
         DIV32
@@ -1098,7 +1202,7 @@ stage8  STG     8
         lbne    rowsh@                  ; a row low with no column driven: shorted
         lbsr    kscan                   ; any key down?
         tsta
-        beq     kok@
+        lbeq    kok@
         clra
         sta     >OUT1                   ; gate closed before showing
         inc     >NWARN
@@ -1168,6 +1272,8 @@ kw1@    lds     #STACKTOP
         clra
         sta     >OUT1
         ldb     >KIDX
+        cmpb    #KLOCAL
+        lbeq    hpmode                  ; LOCAL: HP-IB mode (cal backup), back at stage 9
         cmpb    #M_KACAL-M_KEY0
         bne     kw4@
         lda     #1
@@ -1188,7 +1294,7 @@ kw3@    leay    -1,y
 kw5@    leay    -1,y
         bne     kw5@
         dec     >KTIME
-        bne     kw1@
+        lbne    kw1@
 * ---- stage 9: display walk (first pass only; checked by eye) --------------------------
 stage9  STG     9
         lda     >FIRST
@@ -1534,7 +1640,9 @@ inc@    lda     ,u
         bne     inc@
         bra     shw@
 st@     sta     ,u
-shw@    lda     >NWARN
+shw@    lda     #1
+        sta     >ELOFF                  ; the summary messages are not logged
+        lda     >NWARN
         beq     nowarn@
         SHOW    M_ERRS,5
         bra     cnt@
@@ -1543,8 +1651,169 @@ nowarn@ lda     >NBAD
         SHOW    M_CALERRS,5
         bra     cnt@
 allok@  SHOW    M_PASSED,5
-cnt@    SHOW    RAMIDX,5
+cnt@    lda     >ELCNT                  ; errors this pass: offer the review
+        lbne    offer
+revdone SHOW    RAMIDX,5
+        clr     >ELCNT                  ; next pass, new log
+        clr     >ELNT
+        clr     >ELOFF
         lbra    loop
+
+* ---- error review (end of pass) -------------------------------------------------------
+* "SHIFT=REVIEW" for 10 s. SHIFT: "ERR 01 OF 05" then the error with ERR lit; DOWN = next,
+* UP = previous (both wrap), SHIFT = continue with the next pass, as do 30 s without a key.
+* A key acts once per press. Real stack for kscan; the NMI gate is closed before each refresh.
+offer   SHOW    M_REVQ,1
+        lda     >ELCNT                  ; entries in the list
+        cmpa    #ELMAX
+        bls     of0@
+        lda     #ELMAX
+of0@    sta     >ELN
+        clr     >ELPREV
+        ldd     #ELOFFER
+        std     >ELTIME
+of1@    lds     #STACKTOP
+        lbsr    kscan
+        tfr     a,b
+        clra
+        sta     >OUT1                   ; gate closed
+        tstb
+        beq     of2@
+        ldb     >KIDX
+        cmpb    #KSHIFT
+        bne     of2@
+        inc     >ELPREV                 ; SHIFT is still down: wait for its release
+        clr     >ELPOS
+        bra     rshow
+of2@    lbsr    el50ms
+        bne     of1@
+        lbra    revdone
+
+* show entry ELPOS: its number, then the error
+rshow   TORAM2  t_errn                  ; "ERR 01 OF 05"
+        lda     >ELPOS
+        inca
+        TWODIG  >RAM2+4
+        lda     >ELN
+        TWODIG  >RAM2+10
+        SHOW    RAM2IDX,2
+        ldx     #ELLIST
+        ldb     >ELPOS
+        ldb     b,x
+        cmpb    #ELTBASE
+        blo     rs1@                    ; a ROM message: show it by index
+        subb    #ELTBASE                ; a text slot: copy it into the second buffer
+        lda     #12
+        mul
+        ldy     #ELTXT
+        leay    d,y
+        ldu     #RAM2
+        ldb     #12
+rs2@    lda     ,y+
+        sta     ,u+
+        decb
+        bne     rs2@
+        clr     >RAM2-1
+        lda     #ERRF
+        sta     >RAM2+12
+        ldb     #RAM2IDX
+rs1@    SHOWB   1
+        ldd     #ELIDLE
+        std     >ELTIME
+rk1@    lds     #STACKTOP
+        lbsr    kscan
+        tfr     a,b
+        clra
+        sta     >OUT1                   ; gate closed
+        tstb
+        bne     rk2@
+        clr     >ELPREV                 ; no key down
+        bra     rk3@
+rk2@    tst     >ELPREV
+        bne     rk3@                    ; still the same press
+        inc     >ELPREV
+        ldb     >KIDX
+        cmpb    #KSHIFT
+        lbeq    revdone
+        cmpb    #KDOWN
+        beq     rdn@
+        cmpb    #KUP
+        beq     rup@
+rk3@    lbsr    el50ms
+        bne     rk1@
+        lbra    revdone
+rdn@    lda     >ELPOS                  ; next, wrapping to the first
+        inca
+        cmpa    >ELN
+        blo     rd1@
+        clra
+rd1@    sta     >ELPOS
+        lbra    rshow
+rup@    lda     >ELPOS                  ; previous, wrapping to the last
+        bne     ru1@
+        lda     >ELN
+ru1@    deca
+        sta     >ELPOS
+        lbra    rshow
+
+* about 50 ms, kicked every 25 ms; counts ELTIME down. Out: Z set when it reaches 0.
+el50ms  KICK
+        ldy     #6250
+e5a@    leay    -1,y
+        bne     e5a@
+        KICK
+        ldy     #6100                   ; less the key scan before the next kick
+e5b@    leay    -1,y
+        bne     e5b@
+        ldd     >ELTIME
+        subd    #1
+        std     >ELTIME
+        rts
+
+* log message DP if its ERR flag is set, then wait ELXTRA x 0.2 s more. Called with ELOG
+* (link in S). Uses A, B, X, Y, U.
+elog    lda     >ELOFF
+        lbne    elx@
+        MSGPTR                          ; Y -> last character, flags at 1,Y
+        lda     1,y
+        anda    #ERRF
+        lbeq    elx@
+        lda     >ELCNT
+        inca
+        beq     elw@                    ; 255 already: just wait
+        sta     >ELCNT
+        cmpa    #ELMAX
+        bhi     elw@                    ; list full: counted, not kept
+        ldx     #ELLIST-1
+        tfr     a,b
+        abx                             ; X -> this entry
+        tfr     dp,a
+        cmpa    #RAM2IDX
+        bhs     elt@                    ; a RAM buffer: keep its text
+        sta     ,x
+        bra     elw@
+elt@    ldb     >ELNT
+        cmpb    #ELNTXT
+        blo     elt2@
+        lda     #M_ELLOST               ; no text slot left
+        sta     ,x
+        bra     elw@
+elt2@   inc     >ELNT
+        tfr     b,a
+        adda    #ELTBASE
+        sta     ,x
+        lda     #12
+        mul
+        ldu     #ELTXT
+        leau    d,u
+        leay    -11,y                   ; first character
+        ldb     #12
+elc@    lda     ,y+
+        sta     ,u+
+        decb
+        bne     elc@
+elw@    WAIT    ELXTRA
+elx@    jmp     ,s
 
 * =================================================================================
 * failures
@@ -1718,6 +1987,738 @@ sgarb@  lda     #5
         rts
 
 * =================================================================================
+* HP-IB mode: LOCAL in the PRESS KEYS window; LOCAL again leaves it and the pass goes on
+* with stage 9. The meter listens and talks at its own HP-IB address so a PC can back up
+* the cal RAM (docs/CAL_TRANSFER.md). Read-only: nothing outside the scratch RAM is written.
+*   TRIG ...   accepted, ignored (WinGPIB sends TRIG 4 first)
+*   PEEK n     the 16-bit cell at n (big-endian, signed) in HP's number format,
+*              " 13.344000E+03". 0 for n outside $0040-$7FFF and for the security code
+*              $0366-$0371, which HP's PEEK hides too. $0000-$003F (I/O, CALREQ) is never read.
+*   ID?        "HP3457A DIAG 1"
+*   CALDUMP?   $0040-$01FF as 896 hex digits, "," and the CRC-32 (as zlib) of the 448 bytes
+* Commands end with LF, ';' or EOI; lower case is accepted; anything else is ignored.
+* Replies end with CR LF, EOI on the LF. A new command drops a reply not yet sent.
+* Polled with interrupts masked; the watchdog is kicked on every turn of the loop.
+hpmode  clr     >CWRES                  ; no failed write to report
+* (entered here too after a write cycle whose lock didn't open, with CWRES set)
+hpinit  clra
+        sta     >OUT1                   ; NMI gate closed
+        clr     >CWEN                   ; cal writes need a new CALEN
+* the meter's address as the HP ROM checks it (w_92A0): $0359 = $035A = ~$035B, else 22;
+* 31 (talk only) can't answer queries, so 22 then too
+        lda     >HPADRV
+        cmpa    >HPADRV+1
+        bne     ha1@
+        ldb     >HPADRV+2
+        comb
+        stb     >TMP
+        cmpa    >TMP
+        bne     ha1@
+        cmpa    #31
+        blo     ha2@
+ha1@    lda     #HPDEF
+ha2@    sta     >HPADR
+* the 8291A set up as the HP ROM does at boot: reset, interrupts off, aux $22 (clock),
+* aux A $81 (hold off after each byte), $01, $68, aux B $B8, address mode 1, address 1 off,
+* address 0 = HPADR with talker and listener on, then pon
+        lda     #$02
+        sta     >GPIB+5
+        clr     >GPIB+1
+        clr     >GPIB+2
+        clr     >GPIB+3
+        lda     #$22
+        sta     >GPIB+5
+        lda     #$81
+        sta     >GPIB+5
+        lda     #$01
+        sta     >GPIB+5
+        lda     #$68
+        sta     >GPIB+5
+        lda     #$B8
+        sta     >GPIB+5
+        lda     #$01
+        sta     >GPIB+4                 ; address mode 1
+        lda     #$E0
+        sta     >GPIB+6                 ; address 1: DT1 = DL1 = 1 (off)
+        lda     >HPADR
+        sta     >GPIB+6                 ; address 0: DT0 = DL0 = 0
+        clr     >GPIB+5                 ; aux 00: pon
+        clr     >HISR
+        clr     >HLLEN
+        clr     >HOMODE
+        lda     #1
+        sta     >HKPREV                 ; LOCAL is still down
+        lds     #STACKTOP
+        lbsr    hshowadr                ; "HPIB ADRS 22"
+        lda     >CWRES                  ; a write cycle failed: report it to the PC
+        beq     hploop
+        clr     >CWRES
+        lbsr    hcode
+hploop  lds     #STACKTOP               ; (SHOW used S as a link)
+        KICK
+        lda     >GPIB+1                 ; ISR1 clears on read: keep what was seen
+        ora     >HISR
+        sta     >HISR
+        bita    #$08                    ; DEC: device clear (SDC/DCL) from the controller
+        beq     hl0@
+        anda    #$F7
+        sta     >HISR
+        clr     >HLLEN                  ; drop the partial command and any reply
+        clr     >HOMODE
+        clr     >GPIB+3                 ; status byte: MAV off
+        tst     >CWEN                   ; cal writes need a new CALEN
+        beq     hl0@
+        clr     >CWEN
+        lbsr    hshowadr                ; "CAL WRITE ON" no longer
+        lda     >HISR
+hl0@    bita    #$01                    ; BI: a byte from the bus
+        beq     hl2@
+        lbsr    hrx
+hl2@    lda     >HOMODE                 ; a reply to send?
+        beq     hl3@
+        lda     >GPIB+4                 ; ADS: addressed to talk?
+        bita    #$02
+        beq     hl3@
+        lda     >HISR
+        bita    #$02                    ; BO: the last byte was taken
+        beq     hl3@
+        lbsr    htx
+hl3@    dec     >HSCAN                  ; the keys every 256 turns (~20 ms)
+        lbne    hploop
+        lbsr    kscan
+        clr     >OUT1                   ; gate closed (CLR keeps A)
+        tsta
+        beq     hl4@
+        tst     >HKPREV
+        lbne    hploop                    ; still the same press
+        inc     >HKPREV
+        ldb     >KIDX
+        cmpb    #KLOCAL
+        lbne    hploop                    ; other keys do nothing here
+* LOCAL: off the bus again, as at the end of stage 7, and on with the pass
+        lda     #$60
+        sta     >GPIB+6                 ; address 0: DT0 = DL0 = 1
+        lda     #$E0
+        sta     >GPIB+6
+        lda     #$02
+        sta     >GPIB+5                 ; chip reset
+        SHOW    M_HPOFF,3
+        lbra    stage9
+hl4@    clr     >HKPREV
+        lbra    hploop
+
+* a byte from the bus (LBSR): add it to the command line; LF, ';' or EOI end the command
+hrx     lda     >HISR
+        tfr     a,b
+        anda    #$EE                    ; BI and END taken
+        sta     >HISR
+        andb    #$10
+        stb     >TMP2                   ; non-zero: EOI came with this byte
+        lda     >GPIB                   ; DIN
+        ldb     #$03
+        stb     >GPIB+5                 ; finish handshake (aux A holds off after each byte)
+        cmpa    #$0A
+        beq     hx9@
+        cmpa    #';'
+        beq     hx9@
+        cmpa    #$0D
+        beq     hx8@                    ; CR: ignored
+        cmpa    #'a'
+        blo     hx1@
+        cmpa    #'z'
+        bhi     hx1@
+        suba    #'a'-'A'
+hx1@    ldb     >HLLEN
+        cmpb    #HLMAX
+        bhs     hx8@                    ; too long: the rest is dropped
+        ldx     #HLINE
+        sta     b,x
+        incb
+        stb     >HLLEN
+hx8@    tst     >TMP2
+        bne     hx9@
+        rts
+hx9@    clr     >HOMODE                 ; a new command drops an unsent reply
+        clr     >GPIB+3                 ; status byte: MAV off
+        lbsr    hcmd
+        clr     >HLLEN
+        rts
+
+* run the command in HLINE (LBSR)
+hcmd    ldx     #HLINE
+        ldb     >HLLEN
+        clr     b,x                     ; end mark
+hc0@    lda     ,x
+        cmpa    #' '
+        bne     hc1@
+        leax    1,x
+        bra     hc0@
+hc1@    leay    s_trig,pcr
+        lbsr    hmatch
+        beq     hc9@                    ; TRIG: nothing to do
+        leay    s_peek,pcr
+        lbsr    hmatch
+        lbeq    hpeek
+        leay    s_id,pcr
+        lbsr    hmatch
+        beq     hc2@
+        leay    s_dump,pcr
+        lbsr    hmatch
+        lbeq    hdump
+        leay    s_calen,pcr
+        lbsr    hmatch
+        lbeq    hcalen
+        leay    s_calrec,pcr
+        lbsr    hmatch
+        lbeq    hcalrec
+        leay    s_caldis,pcr
+        lbsr    hmatch
+        lbeq    hcaldis
+hc9@    rts                             ; unknown: ignored
+hc2@    leay    s_idr,pcr
+        ldu     #HOBUF
+hc3@    lda     ,y+
+        sta     ,u+
+        bne     hc3@
+        leau    -1,u
+        lbra    hreply
+
+* does the line at X start with the 0-terminated word at Y? Z = 1: yes, X moved past it;
+* Z = 0: no, X unchanged
+hmatch  pshs    x
+hm1@    lda     ,y+
+        beq     hm2@
+        cmpa    ,x+
+        beq     hm1@
+        puls    x,pc                    ; Z = 0 from the compare
+hm2@    leas    2,s                     ; Z = 1 from the end mark (LEAS keeps the flags)
+        rts
+
+* a decimal number at X (LBSR): spaces, optional sign, digits. Out: NUM16 = value,
+* TMP = 1 if '-', TMP+1 = 1 if bad (no digits or above 65535), X just past the number.
+hparse  lda     ,x
+        cmpa    #' '
+        bne     hp1@
+        leax    1,x
+        bra     hparse
+hp1@    clr     >TMP                    ; minus sign seen
+        clr     >TMP+1                  ; bad: overflow or no digits
+        cmpa    #'+'
+        beq     hp2@
+        cmpa    #'-'
+        bne     hp3@
+        inc     >TMP
+hp2@    leax    1,x
+hp3@    ldd     #0
+        std     >NUM16
+        lda     ,x
+        suba    #'0'
+        cmpa    #9
+        bls     hp4@
+        inc     >TMP+1                  ; no digit at all
+hp4@    lda     ,x
+        suba    #'0'
+        cmpa    #9
+        bhi     hp6@                    ; end of the number (X stays on it)
+        leax    1,x
+        sta     >TMP2
+        ldd     >NUM16
+        cmpd    #6553                   ; x 10 would pass 65535
+        bhi     hp5@
+        lslb
+        rola
+        std     >DIVD                   ; x 2
+        lslb
+        rola
+        lslb
+        rola                            ; x 8
+        addd    >DIVD
+        addb    >TMP2
+        adca    #0
+        bcs     hp5@
+        std     >NUM16
+        bra     hp4@
+hp5@    inc     >TMP+1                  ; too big
+        bra     hp4@
+hp6@    rts
+
+* PEEK n: the cell as a signed number in HP's format
+hpeek   lbsr    hparse
+        ldd     #0
+        tst     >TMP+1
+        bne     hp9@
+        tst     >TMP                    ; negative: out of range (-0 gives 0 as well)
+        bne     hp9@
+        ldx     >NUM16
+hp7@    cmpx    #CAL_LO                 ; I/O and CALREQ ($0000-$003F): never read
+        blo     hp9@
+        cmpx    #$7FFF
+        bhi     hp9@
+        cmpx    #$0365                  ; the security code $0366-$0371 (a cell at $0365
+        blo     hp8@                    ; includes $0366)
+        cmpx    #$0371
+        bls     hp9@
+hp8@    ldd     ,x                      ; big-endian cell
+hp9@    lbra    hnum
+
+* D (signed) -> HOBUF in HP's format: sign or space, 8 digits with the point after the
+* integer part, "E+00" (below 1000) or "E+03", CR LF. Then send it.
+hnum    std     >NUM16
+        ldb     #' '
+        tst     >NUM16
+        bpl     hn1@
+        ldd     #0
+        subd    >NUM16
+        std     >NUM16
+        ldb     #'-'
+hn1@    stb     >HOBUF
+        DEC5                            ; NUM16 -> 5 digits at DIG (uses D, X, Y)
+        ldx     #DIG                    ; skip leading zeros, keep at least one digit
+        ldb     #5
+hn2@    cmpb    #1
+        beq     hn3@
+        lda     ,x
+        cmpa    #'0'
+        bne     hn3@
+        leax    1,x
+        decb
+        bra     hn2@
+hn3@    stb     >TMP+1                  ; digits (1-5)
+        clr     >TMP                    ; exponent 0
+        cmpb    #4
+        blo     hn4@
+        subb    #3                      ; 4-5 digits: thousands before the point, "E+03"
+        lda     #3
+        sta     >TMP
+hn4@    ldu     #HOBUF+1
+hn5@    lda     ,x+                     ; integer part
+        sta     ,u+
+        decb
+        bne     hn5@
+        lda     #'.'
+        sta     ,u+
+        ldb     >TMP                    ; 0 or 3 more digits after the point
+        beq     hn7@
+hn6@    lda     ,x+
+        sta     ,u+
+        decb
+        bne     hn6@
+hn7@    ldb     #8                      ; zeros to 8 digits in all
+        subb    >TMP+1
+        beq     hn9@
+        lda     #'0'
+hn8@    sta     ,u+
+        decb
+        bne     hn8@
+hn9@    ldd     #'E'*256+'+'
+        std     ,u++
+        lda     #'0'
+        ldb     >TMP
+        addb    #'0'
+        std     ,u++
+        ldd     #$0D0A
+        std     ,u++
+* HOBUF up to U is the reply: start sending it
+hreply  tfr     u,d
+        subd    #HOBUF
+        stb     >HOLEN
+        ldd     #0
+        std     >HOPOS
+        lda     #1
+        sta     >HOMODE
+        lda     #MAV
+        sta     >GPIB+3                 ; status byte: a reply is waiting
+        rts
+
+* CALDUMP?: CRC-32 (reflected, polynomial $EDB88320, as zlib) of $0040-$01FF, then the
+* reply is generated byte by byte from the RAM (htx)
+hdump   ldd     #$FFFF
+        std     >HCRC
+        std     >HCRC+2
+        ldx     #CAL_LO
+hd1@    KICK
+        lda     ,x+
+        eora    >HCRC+3
+        sta     >HCRC+3
+        ldb     #8
+hd2@    lsr     >HCRC
+        ror     >HCRC+1
+        ror     >HCRC+2
+        ror     >HCRC+3
+        bcc     hd3@
+        lda     >HCRC
+        eora    #$ED
+        sta     >HCRC
+        lda     >HCRC+1
+        eora    #$B8
+        sta     >HCRC+1
+        lda     >HCRC+2
+        eora    #$83
+        sta     >HCRC+2
+        lda     >HCRC+3
+        eora    #$20
+        sta     >HCRC+3
+hd3@    decb
+        bne     hd2@
+        cmpx    #CAL_HI+1
+        bne     hd1@
+        com     >HCRC
+        com     >HCRC+1
+        com     >HCRC+2
+        com     >HCRC+3
+        ldd     #0
+        std     >HOPOS
+        lda     #2
+        sta     >HOMODE
+        lda     #MAV
+        sta     >GPIB+3                 ; status byte: a reply is waiting
+        rts
+
+* send the next reply byte (LBSR; the 8291A is talker and ready). EOI goes with the LF.
+htx     lda     >HOMODE
+        cmpa    #2
+        beq     ht2@
+        ldx     #HOBUF                  ; mode 1: from HOBUF
+        ldb     >HOPOS+1
+        lda     b,x
+        incb
+        cmpb    >HOLEN
+        beq     ht9@                    ; the last byte
+        bra     ht8@
+ht2@    ldd     >HOPOS                  ; mode 2: CALDUMP? stream
+        cmpd    #CALDLEN
+        bhs     ht4@
+        lsra                            ; byte index; C = low nibble
+        rorb
+        pshs    cc
+        addd    #CAL_LO
+        tfr     d,x
+        ldb     ,x
+        puls    cc
+        bcs     ht3@
+        lsrb
+        lsrb
+        lsrb
+        lsrb
+ht3@    andb    #$0F
+        HEXB
+        tfr     b,a
+        bra     ht8@
+ht4@    subd    #CALDLEN
+        bne     ht5@
+        lda     #','
+        bra     ht8@
+ht5@    cmpb    #9
+        bhs     ht7@
+        decb                            ; CRC digit 0-7
+        lsrb                            ; byte; C = low nibble
+        pshs    cc
+        ldx     #HCRC
+        ldb     b,x
+        puls    cc
+        bcs     ht6@
+        lsrb
+        lsrb
+        lsrb
+        lsrb
+ht6@    andb    #$0F
+        HEXB
+        tfr     b,a
+        bra     ht8@
+ht7@    lda     #$0D
+        cmpb    #9
+        beq     ht8@
+        lda     #$0A                    ; the last byte
+        bra     ht9@
+ht9@    ldb     #$06
+        stb     >GPIB+5                 ; aux: send EOI with the next byte
+        clr     >HOMODE                 ; the reply is done after this byte
+        clr     >GPIB+3                 ; status byte: MAV off
+ht8@    ldb     >HISR
+        andb    #$FD                    ; BO taken
+        stb     >HISR
+        sta     >GPIB                   ; BOUT
+        ldd     >HOPOS
+        addd    #1
+        std     >HOPOS
+        rts
+
+* "HPIB ADRS 22" (LBSR)
+hshowadr TORAM2 t_hpadr
+        lda     >HPADR
+        TWODIG  >RAM2+10
+        HSHOW   RAM2IDX,1
+        rts
+
+* reply A (a small signed number, -9..9) as "0", "1", "-4" ... with CR LF
+hcode   ldu     #HOBUF
+        tsta
+        bpl     hk1@
+        nega
+        ldb     #'-'
+        stb     ,u+
+hk1@    adda    #'0'
+        sta     ,u+
+        ldd     #$0D0A
+        std     ,u++
+        lbra    hreply
+
+* ---- cal writes (PROPOSAL: review before use on a meter; docs/CAL_TRANSFER.md) ----------
+* CALEN n: ask to write n items. "LOAD nn REC?" until ENT (reply 1: writes allowed) or any
+* other key or 30 s (reply 0). Meanwhile the bus waits: the 8291A holds the next byte and
+* answers serial polls by itself.
+hcalen  lbsr    hparse
+        lda     >NUM16+1
+        ldb     >NUM16
+        orb     >TMP+1
+        beq     ce1@
+        lda     #99
+ce1@    cmpa    #99
+        bls     ce2@
+        lda     #99
+ce2@    sta     >TMP2
+        TORAM2  t_load
+        lda     >TMP2
+        TWODIG  >RAM2+5
+        HSHOW   RAM2IDX,1
+        ldd     #ELIDLE                 ; 30 s
+        std     >ELTIME
+        lda     #1
+        sta     >HKPREV                 ; a fresh press is needed
+ce3@    lbsr    kscan
+        clr     >OUT1                   ; gate closed (CLR keeps A)
+        tsta
+        beq     ce4@
+        tst     >HKPREV
+        bne     ce5@                    ; still the same press
+        inc     >HKPREV
+        ldb     >KIDX
+        cmpb    #KENT
+        beq     ce7@
+        bra     ce6@                    ; any other key: no
+ce4@    clr     >HKPREV
+ce5@    lbsr    el50ms
+        bne     ce3@
+ce6@    clr     >CWEN                   ; refused or timed out
+        lbsr    hshowadr
+        clra
+        lbra    hcode
+ce7@    lda     #1
+        sta     >CWEN
+        HSHOW   M_CWON,1                ; "CAL WRITE ON"
+        lda     #1
+        lbra    hcode
+
+* CALDIS: cal writes off again
+hcaldis clr     >CWEN
+        lbsr    hshowadr
+        clra
+        lbra    hcode
+
+* CALREC a,hex: write one cal item - a whole record with its checksum, a complement pair, or
+* CALNUM - at its exact address and length. Only after CALEN was granted, only if the item
+* checks, and nothing is written if it equals the meter's. The item is parsed in place into
+* HLINE: address (2), length (1), data. Reply: 0 written or already equal, -1 not allowed,
+* -2 not a cal item / wrong length / syntax, -3 bad checksum or complement, -4 the lock did
+* not open, -5 read back wrong, -6 the lock did not close again (writes turned off).
+hcalrec lda     #-1
+        tst     >CWEN
+        lbeq    hcode
+        lbsr    hparse
+        lda     #-2
+        tst     >TMP+1
+        lbne    hcode
+        tst     >TMP
+        lbne    hcode
+        ldb     ,x+
+        cmpb    #','
+        lbne    hcode
+        ldy     >NUM16                  ; (X is always ahead of what is written to HLINE)
+        sty     >HLINE
+        clr     >HLINE+2
+        ldu     #HLINE+3
+cr1@    ldb     ,x
+        beq     cr2@                    ; end mark
+        lbsr    hhex
+        bcs     crbad@
+        lslb
+        lslb
+        lslb
+        lslb
+        stb     >TMP2
+        ldb     1,x
+        lbsr    hhex
+        bcs     crbad@
+        orb     >TMP2
+        stb     ,u+
+        leax    2,x
+        inc     >HLINE+2
+        lda     >HLINE+2
+        cmpa    #11
+        bls     cr1@
+crbad@  lda     #-2
+        lbra    hcode
+cr2@    lbsr    cwcheck                 ; A = 0 ok / -2 / -3, B = 1 if equal to the meter's
+        tsta
+        lbne    hcode
+        tstb
+        lbne    hcode                   ; equal: nothing to write (A = 0)
+* the write cycle: arm the signature and stop kicking with the NMI gate shut. The watchdog
+* resets the CPU in ~0.52 s and the reset code goes to cwback, as the HP ROM's w_8B7B does.
+        ldd     #CWMAG1
+        std     >CWSIG
+        ldd     #CWMAG2
+        std     >CWSIG+2
+        clr     >OUT1
+cw1@    bra     cw1@
+
+* hex digit in B -> 0-15 in B, C = 1 if it isn't one
+hhex    subb    #'0'
+        bcs     hh9@
+        cmpb    #9
+        bls     hh8@
+        subb    #'A'-'0'
+        bcs     hh9@
+        cmpb    #5
+        bhi     hh9@
+        addb    #10
+hh8@    andcc   #$FE
+        rts
+hh9@    orcc    #1
+        rts
+
+* check the item in HLINE (address, length, data) against the cal table (LBSR). Out: A = 0
+* if it is a cal item of the right length with a valid checksum or complement, -2 if not an
+* item or the wrong length, -3 if its check fails; B = 1 if it equals the meter's bytes.
+* Uses X, Y, U.
+cwcheck ldx     >HLINE
+        cmpx    #CALNUMA                ; CALNUM: 2 bytes, no check
+        bne     ck1@
+        lda     >HLINE+2
+        cmpa    #2
+        bne     ck8@
+        bra     ck6@
+ck1@    leay    caltab,pcr
+ck2@    ldu     ,y
+        beq     ck8@                    ; not in the table
+        cmpu    >HLINE
+        beq     ck3@
+        leay    5,y
+        bra     ck2@
+ck3@    ldb     2,y                     ; record: size bytes; pair: size + complements
+        tst     3,y
+        beq     ck4@
+        lslb
+ck4@    cmpb    >HLINE+2
+        bne     ck8@
+        ldu     #HLINE+3
+        tst     3,y
+        bne     ck5@
+        decb                            ; record: last byte = ~(sum of the others)
+        clra
+ck41@   adda    ,u+
+        decb
+        bne     ck41@
+        coma
+        cmpa    ,u
+        bne     ck9@
+        bra     ck6@
+ck5@    ldb     2,y                     ; pair: each byte, then its complement
+        leax    b,u
+ck51@   lda     ,u+
+        coma
+        cmpa    ,x+
+        bne     ck9@
+        decb
+        bne     ck51@
+ck6@    ldx     >HLINE                  ; the same as the meter's?
+        ldu     #HLINE+3
+        ldb     >HLINE+2
+ck7@    lda     ,u+
+        cmpa    ,x+
+        bne     ck71@
+        decb
+        bne     ck7@
+        clra
+        ldb     #1
+        rts
+ck71@   clra
+        clrb
+        rts
+ck8@    lda     #-2
+        clrb
+        rts
+ck9@    lda     #-3
+        clrb
+        rts
+
+* after the watchdog reset of a write cycle (from reset; no stack, NMI gate shut). The item
+* in HLINE is checked again first: only a valid item that differs from the meter's leads to
+* CALREQ. Then the HP ROM's sequence: ~4 ms, read CALREQ, probe $01FD (put back), write,
+* OTL kick (closes the lock), read back, probe again (must not stick).
+cwback  ldd     #0
+        std     >CWSIG
+        std     >CWSIG+2
+        clr     >HLLEN                  ; hcmd never returned to clear the command line
+        lds     #STACKTOP
+        lbsr    cwcheck
+        tsta
+        bne     cb0@                    ; not a valid item: nothing is touched
+        tstb
+        beq     cb1@
+cb0@    lbra    reset                   ; (an equal item can't come from hcalrec either)
+cb1@    ldx     #1000                   ; ~4 ms, as the HP ROM waits (1002 x 8 cycles)
+cb2@    leax    -1,x
+        bne     cb2@
+        lda     >CALREQ                 ; the only access: opens the write window (~4 ms)
+        lda     >CALPRB                 ; probe: is the window open?
+        sta     >TMP2
+        inca
+        sta     >CALPRB
+        cmpa    >CALPRB
+        bne     cbshut@                 ; no: nothing was written
+        lda     >TMP2
+        sta     >CALPRB                 ; put the probe byte back
+        ldx     >HLINE
+        ldu     #HLINE+3
+        ldb     >HLINE+2
+cb3@    lda     ,u+
+        sta     ,x+
+        decb
+        bne     cb3@
+        KICK                            ; OTL: closes the window
+        lda     >TMP2                   ; read back (the probe byte too)
+        cmpa    >CALPRB
+        bne     cbrb@
+        ldx     >HLINE
+        ldu     #HLINE+3
+        ldb     >HLINE+2
+cb4@    lda     ,u+
+        cmpa    ,x+
+        bne     cbrb@
+        decb
+        bne     cb4@
+        lda     >CALPRB                 ; probe again: it must not stick now
+        inca
+        sta     >CALPRB
+        cmpa    >CALPRB
+        beq     cbopen@
+        clra                            ; written
+        bra     cbrep@
+cbopen@ lda     >TMP2                   ; still open: put it back, writes off
+        sta     >CALPRB
+        clr     >CWEN
+        lda     #-6
+        bra     cbrep@
+cbrb@   lda     #-5
+cbrep@  lbsr    hcode
+        lbra    hploop
+cbshut@ lda     #-4                     ; the window didn't open (or power was cut in the
+        sta     >CWRES                  ; cycle): nothing written; HP-IB set up again
+        SHOW    M_CWFAIL,5
+        lbra    hpinit
+
+* =================================================================================
 * key scan (LBSR; stack and OUT1 free to use): A = 0 if no key, else 1 with KIDX =
 * row*8+col of the first key found. Leaves OUT1 = $FF (caller closes the gate).
 kscan   clr     >KCOL
@@ -1816,14 +2817,17 @@ regc@   clrb
         jmp     ,s
 
 * ---------------------------------------------------------------------------------
-* raw refresh for the display walk (link in S, like REFRESH): position p shows all
-* segments (A=$F, B=$F, C=1) if RAWMODE = 0 or p = RAWPOS, else a blank (code $20).
+* raw refresh for the display walk (link in S, like REFRESH): position p shows the
+* all-segments character if RAWMODE = 0 or p = RAWPOS, else a blank (code $20). The glass
+* takes character codes, not segments: all segments is code $3A (A=$A, B bits 0-1 = 3,
+* C=0), as in the HP ROM's power-on frame; B bits 2-3 = 3 add the comma (punctuation).
+* (A=$F, B=$F, C=1 was code $7F, which the glass shows as '?'.)
 rawref  ldx     #OUT2
         DOPEN
         DSELECT
         INSTR   $B8
         INSTR   $0A
-        RAWNIB  $0F,$00
+        RAWNIB  $0A,$00
         INSTR   $1A
         RAWNIB  $0F,$02
         INSTR   $BC
@@ -1834,7 +2838,7 @@ rawref  ldx     #OUT2
         anda    #$FF-INA
         NCLK    44
         INSTR   $2A
-        RAWNIB  $01,$00
+        RAWNIB  $00,$00
         INSTR   $C8
         DCLOSE
         jmp     ,s
@@ -2109,6 +3113,12 @@ m_noline fcb    0
 m_errs  fcb     0
         fcc     "ERRORS FOUND"
         fcb     ERRF
+m_revq  fcb     0
+        fcc     "SHIFT=REVIEW"
+        fcb     0
+m_ellost fcb    0
+        fcc     "(TEXT LOST) "
+        fcb     ERRF
 m_link  fcb     0
         fcc     "LINK TEST   "
         fcb     0
@@ -2168,6 +3178,15 @@ m_hpibok fcb    0
         fcb     0
 m_hpibno fcb    0
         fcc     "U614 NO RESP"
+        fcb     ERRF
+m_hpoff fcb     0
+        fcc     "HPIB OFF    "
+        fcb     0
+m_cwon  fcb     0
+        fcc     "CAL WRITE ON"
+        fcb     0
+m_cwfail fcb    0
+        fcc     "CAL WR FAIL "
         fcb     ERRF
 m_keys  fcb     0
         fcc     "KEYBOARD    "
@@ -2241,16 +3260,16 @@ m_key0  fcb     0
         fcb     0
         fcc     "KEY 3       "
         fcb     0
-        fcb     0
+m_klocal fcb    0
         fcc     "KEY LOCAL   "
         fcb     0
-        fcb     0
+m_kshift fcb    0
         fcc     "KEY SHIFT   "
         fcb     0
-        fcb     0
+m_kdown fcb     0
         fcc     "KEY DOWN    "
         fcb     0
-        fcb     0
+m_kup   fcb     0
         fcc     "KEY UP      "
         fcb     0
         fcb     0
@@ -2401,6 +3420,8 @@ M_TIMERS equ    (m_timers-msgtab)/MSGLEN
 M_NONMI equ     (m_nonmi-msgtab)/MSGLEN
 M_NOLINE equ    (m_noline-msgtab)/MSGLEN
 M_ERRS  equ     (m_errs-msgtab)/MSGLEN
+M_REVQ  equ     (m_revq-msgtab)/MSGLEN
+M_ELLOST equ    (m_ellost-msgtab)/MSGLEN
 M_LINK  equ     (m_link-msgtab)/MSGLEN
 M_NOUART equ    (m_nouart-msgtab)/MSGLEN
 M_TXSTUCK equ   (m_txstuck-msgtab)/MSGLEN
@@ -2421,6 +3442,9 @@ M_RESTART equ   (m_restart-msgtab)/MSGLEN
 M_HPIB  equ     (m_hpib-msgtab)/MSGLEN
 M_HPIBOK equ    (m_hpibok-msgtab)/MSGLEN
 M_HPIBNO equ    (m_hpibno-msgtab)/MSGLEN
+M_HPOFF equ     (m_hpoff-msgtab)/MSGLEN
+M_CWON  equ     (m_cwon-msgtab)/MSGLEN
+M_CWFAIL equ    (m_cwfail-msgtab)/MSGLEN
 M_KEYS  equ     (m_keys-msgtab)/MSGLEN
 M_KOK   equ     (m_kok-msgtab)/MSGLEN
 M_KSTUCK equ    (m_kstuck-msgtab)/MSGLEN
@@ -2592,16 +3616,40 @@ t_stage fcc     "IN STAGE 0  "
 t_u614  fcc     "U614 D0 BAD "
 t_rowsh fcc     "ROW 0 SHORT "
 t_aux   fcc     "AUXERR 00000"
+t_errn  fcc     "ERR 00 OF 00"
+t_hpadr fcc     "HPIB ADRS 00"
+t_load  fcc     "LOAD 00 REC?"
+* HP-IB mode: command words (0-terminated) and the ID? reply
+s_trig  fcc     "TRIG"
+        fcb     0
+s_peek  fcc     "PEEK"
+        fcb     0
+s_id    fcc     "ID?"
+        fcb     0
+s_dump  fcc     "CALDUMP?"
+        fcb     0
+s_calen fcc     "CALEN"
+        fcb     0
+s_calrec fcc    "CALREC"
+        fcb     0
+s_caldis fcc    "CALDIS"
+        fcb     0
+s_idr   fcc     "HP3457A DIAG 1"
+        fcb     $0D,$0A,0
 * 8291A SPM/SPS patterns (no bit 6), ending in 00
 gpats   fcb     $01,$02,$04,$08,$10,$20,$80,$AA,$15,$BF,$00
 * 8291A Address 0 patterns (ARS = 0), ending with DT0 = DL0 = 1 (off the bus)
 gapats  fcb     $40,$15,$0A,$55,$2A,$60
 
-* NMI (stage 4 only; the gate is closed otherwise): count ticks. 19 + 7 + 3 + 15 = 44 cycles
+* NMI (stage 4, and briefly in stage 8; the gate is closed otherwise): count ticks and kick
+* the watchdog, as HP's handler at $7694 does. The kick also restarts the tick counter, so
+* the next tick comes 65536 cycles after it. 19 + 7 + 3 + 14 (KICK) + 15 = 58 cycles; the
+* OTL rising edge is 36 cycles after the tick.
 nmih    inc     >NMICNT+1
         bne     n@
         inc     >NMICNT
-n@      rti
+n@      KICK
+        rti
 
 * =================================================================================
 * vectors. $FFF0 (6809 reserved) is left free for the checksum word (tools/asm.py).

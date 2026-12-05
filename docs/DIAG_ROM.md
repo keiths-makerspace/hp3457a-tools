@@ -125,10 +125,18 @@ address lines, data lines and cell bits):
 
 ## Stage 4: NMI tick and line frequency (done)
 - **NMI tick.** With RAM proven, the ROM loads a real stack in the HP return-stack area
-  (`STACKTOP $0287`) and opens the NMI gate (OUT1 b0 = MASK*). It counts a 13-cycle loop over
-  4 ticks and shows `NMI 32.766MS`. The handler costs 44 cycles per tick, which is included.
-  If no tick arrives within 0.2 s: `NO NMI TICK`. Anything outside ±1 % of 32.768 ms gets ERR.
-  The gate is closed again afterwards.
+  (`STACKTOP $0287`) and opens the NMI gate (OUT1 b0 = MASK*). It times one tick-to-tick
+  period with a 13-cycle loop and shows `NMI 32.868MS` (65536 + 36 cycles at the build's
+  `EKHZ`). If no tick arrives within 0.12 s: `NO NMI TICK`. Anything outside ±1 % of 65536
+  cycles gets ERR. The gate is closed again afterwards.
+- **A kick restarts the tick (fixed 2026-12-05).** The NMI tick and the watchdog come from
+  the same counter chain, and every OTL kick restarts it (66501 manual: U514/U515 are reset
+  by INOP activity). HP's ROM kicks only in its NMI handler, so its ticks keep coming. The
+  first version of this stage kicked on every turn of its wait loop, so the counter never
+  reached a tick: **both meters showed `NO NMI TICK`**, while the emulator (which then ran
+  the NMI freely) passed. Now the wait loop doesn't kick, and the handler `nmih` kicks as
+  HP's does (58 cycles; its OTL edge is 36 cycles after the tick). The emulator now restarts
+  the NMI at every kick (and at reset), and the HP ROM still boots with AUXERR 0 under it.
 - **Line frequency.** It times 4 periods of IN1 b7 with 20-cycle loops, then computes
   f × 100 = 40,000,000 / count with a 32/16 shift-subtract division, giving `LINE 60.00HZ`.
   If there is no edge within 0.2 s: `NO LINE SENS`. Anything outside 2 % of 50 or 60 Hz gets ERR.
@@ -207,8 +215,9 @@ are confirmed by the HD6402 data sheet and the schematic.
   - under 300 ms: the time with ERR, then `WDOG EARLY`;
   - over 800 ms: the time with ERR;
   - no reset within 1.2 s: `WDOG NO RST`.
-- **Kick policy:** everything kicks at least every 25 ms. The one exception is the 32.8 ms
-  NMI-tick measurement, the same interval as HP's own NMI-driven kick. So a watchdog that
+- **Kick policy:** everything kicks at least every 25 ms. The one exception is the
+  NMI-tick measurement: there the NMI handler kicks every 32.8 ms, as HP's own handler does
+  (with the NMI dead, nothing kicks for the 0.12 s timeout). So a watchdog that
   fires early is measured rather than looping the ROM forever. `tests/test_diag.py` checks the
   longest gaps.
 - **Unexpected restarts:** each pass writes `RUNSIG $021F` and the stage number (`$0221`). A
@@ -248,6 +257,89 @@ are confirmed by the HD6402 data sheet and the schematic.
   1.5 s.
 - OUT1 b0 is column O6 and also MASK*, the NMI gate, so stage 8 uses the real stack while it
   scans and closes the gate before every display refresh.
+- **LOCAL** in the window enters HP-IB mode (below) instead of being named.
+
+## HP-IB mode: read-only cal backup (done in emulation; first step of docs/CAL_TRANSFER.md)
+**LOCAL** in the `PRESS KEYS` window. The display shows `HPIB ADRS 22` and the meter answers
+on HP-IB until **LOCAL** is pressed again (`HPIB OFF`); the pass then goes on with stage 9.
+Other keys do nothing in the mode. It works without the A/D link, which is the point: a meter
+whose HP firmware won't answer can still have its cal RAM saved.
+
+- **Address**: the meter's own, as the HP ROM checks it (`w_92A0`): `$0359` = `$035A` =
+  complement of `$035B`, and below 31; otherwise 22.
+- **8291A set-up**: the same writes the HP ROM makes at boot (recorded in the emulator):
+  reset, interrupts off, aux `$22 $81 $01 $68 $B8`, address mode 1, address 1 off, address 0,
+  pon. Leaving the mode puts the chip back off the bus, as at the end of stage 7.
+
+| Command | Reply |
+|---|---|
+| `TRIG ...` | none (accepted: WinGPIB sends `TRIG 4` first) |
+| `PEEK n` | the 16-bit cell at n, big-endian and signed, in the HP ROM's format: ` 13.344000E+03`, `-23.219000E+03`, ` 242.00000E+00`, ` 0.0000000E+00` |
+| `ID?` | `HP3457A DIAG 1` |
+| `CALDUMP?` | `$0040-$01FF` as 896 hex digits, `,`, and the CRC-32 of the 448 bytes (as zlib/IEEE) in 8 hex digits |
+
+- `PEEK` answers 0 below `$0040` (the I/O page is **never read**: CALREQ `$0030` arms the cal
+  write window even on a read, and reading 8291A/UART registers clears their status), above
+  `$7FFF`, for negative or malformed numbers, and for the security code `$0366-$0371` (HP's
+  PEEK hides it too). It reads ROM above `$2000`, i.e. the diagnostic ROM.
+- Commands end with LF, `;` or EOI; CR is ignored; lower case is accepted; unknown commands
+  are ignored (no reply). Replies end with CR LF, with EOI on the LF. HP's own firmware sends no
+  EOI there, so a host that stops at LF or at EOI gets the same reply either way.
+- **Status byte**: bit 4 (`$10`, MAV) is set while a reply waits and cleared when its last byte
+  has gone, as HP's firmware does (it shows `$38` with a reply waiting). **WinGPIB serial-polls
+  for it before every read** ("Poll Timeout: MAV not set" without it). `CALDUMP?` sets it after
+  its CRC, about 0.1 s after the command.
+- A new command, or a device clear (SDC/DCL), drops a reply that hasn't been read and clears
+  MAV. The DEC interrupt stays disabled, so the 8291A doesn't hold the bus waiting for the CPU.
+- Polled with interrupts masked; the watchdog is kicked on every turn of the loop and every
+  byte of the CRC; keys are scanned about every 20 ms.
+- Nothing outside the diagnostic ROM's scratch RAM is written: variables in stage 5's area
+  `$0200-$020C`, the command line in stage 3's bad list `$02B0`, the reply in stage 10's area
+  `$0288`. The error log is untouched, so the end-of-pass review still works.
+
+**Proven in emulation** (`tests/test_diag_hpib.py`, 16 tests): entry and exit, the default and
+a stored address, the reply format against the HP ROM's, refused ranges and no access to
+`$0030-$0037`, WinGPIB's exact sequence rebuilding the 448 bytes, `CALDUMP?` data and CRC,
+cal RAM unchanged, no watchdog reset, MAV in the status byte, device clear. End to end over
+TCP through `tools/prologix_server.py` (`++spoll` until MAV, then `++read eoi`), the same match.
+
+### Cal writes: CALEN / CALREC / CALDIS (PROPOSAL: review before use on a meter)
+Restore, item by item, with no staging buffer (there's no free 448-byte block that HP's
+firmware doesn't keep; see docs/CAL_TRANSFER.md section 4.3). `tools/calxfer.py` drives it.
+
+| Command | Reply |
+|---|---|
+| `CALEN n` | The meter shows `LOAD nn REC?`. **ENT** (a fresh press) → `1` and `CAL WRITE ON`; any other key or 30 s → `0`. |
+| `CALREC a,hex` | Writes one item: a whole record including its checksum, the 32-bit constant + complement (`$018B`, 8 bytes), the trim + complement (`$0193`, 2), or CALNUM (`$01FE`, 2). `0` written or already equal; `-1` not enabled; `-2` not an item, wrong length or syntax; `-3` bad checksum or complement; `-4` the lock didn't open; `-5` read back wrong; `-6` the lock didn't close again (writes then off). |
+| `CALDIS` | Writes off, display back to `HPIB ADRS nn`. `0`. |
+
+- **Each item is checked by the ROM** against the stage 3 table (exact address and length,
+  checksum or complement). An item equal to the meter's is not written (no cycle).
+- **The write cycle** is the HP ROM's (`w_8B7B`): a 32-bit signature in RAM, the NMI gate shut,
+  no kicks; the watchdog resets the CPU after ~0.52 s; the reset code finds the signature, **checks
+  the item again** (a stale signature with no valid, different item behind it never reaches
+  CALREQ), waits ~4 ms, reads CALREQ (`$0030`, the only access anywhere in the ROM), probes
+  `$01FD` and puts it back, writes the item, kicks OTL (closes the lock), reads it back and
+  probes again (it must not stick). One cycle per item: a power cut leaves it old or new.
+- The 8291A keeps its state across the watchdog reset (as HP's own CAL over HP-IB needs), so the
+  reply simply follows ~0.53 s later.
+- **Lock didn't open** (also after a power cut in the cycle: the power-on lock holds): nothing is
+  written, `CAL WR FAIL` (ERR), the 8291A is set up again and `-4` waits for the controller.
+- Device clear, LOCAL and `CALDIS` turn writes off; re-entering the mode needs a new `CALEN`.
+
+**Proven in emulation** (`tests/test_diag_hpib.py`, TestCalWrite and TestCalxferCycle): refused
+without CALEN or without ENT; a record written and written back (exactly one cycle and one
+CALREQ read each, nothing else changed, `$01FD` unchanged); equal items need no cycle; bad
+checksum, complement, address, length and syntax refused with no CALREQ access; the pairs and
+CALNUM; a lock that won't open (`-4`) or won't close (`-6`); a power cut in the cycle; a stale
+signature at power-on. **`calxfer.py cycle` end to end over TCP**: backup, write a copy with
+DCV 3 V changed, verify, write the original back, final read byte-identical.
+
+**Not yet proven on a meter (verify):** the real 8291A with this set-up (it is HP's own
+sequence, and stage 7 already exercises the chip), and WinGPIB itself (its terminator handling
+is in Formtest.vb). To try it with WinGPIB on the emulator:
+`python tools/vmeter.py --rom build/diag.bin --prologix`, press **LOCAL** in the `PRESS KEYS`
+window, and point WinGPIB's Prologix Ethernet interface at 127.0.0.1, address 22.
 
 ## Stage 9: display walk (done; first pass only, checked by eye)
 1. Everything on: all segments, punctuation and the 12 annunciators.
@@ -255,6 +347,14 @@ are confirmed by the HD6402 data sheet and the schematic.
 3. Each annunciator in turn, left to right (SMPL ... SHIFT).
 
 It uses a raw refresh (`rawref`) with the same bus timing as the normal one.
+
+The glass takes character codes, not segment bits. A lit position is character `$3A` (A=`$A`,
+B=`$F`, C=0), the code the HP ROM sends for its power-on all-segments frame (found by dumping
+the boot frames in the emulator), with B bits 2-3 = 3 adding the comma. The first version sent
+A=`$F`, B=`$F`, C=1 (code `$7F`), and on a real meter that showed a `?` in each position (Keith,
+bench). Not yet seen on glass: whether `$3A` lights every segment as it does in HP's sequence,
+and whether the comma lights both the dot and the tail **(verify)**. The colon isn't exercised:
+punctuation is one 2-bit value, so a cell can show a comma or a colon, not both.
 
 **Proven in emulation** (`tests/test_diag.py`, 33 tests for the whole ROM): 8291A OK and
 missing; a stuck NPLC key named, with no press window; jumper KEY; ENT named in the press
@@ -317,6 +417,33 @@ steps still run. It counts as a cal error (`CAL ERRORS` at the end of the pass),
 
 **Suggested first use:** on the working meter, inputs open. Expected: `A/D TEST OK`. Then the
 same meter's own TEST (SHIFT + ◄) under the HP ROM should agree. Only then the faulty meter.
+
+## Error log and end-of-pass review (2026-12-05: written, NOT yet assembled or tested)
+Keith's feedback from the first run on the faulty meter: errors scroll past too fast to read.
+- **Every message shown with ERR lit stays 1 s longer** (2 s instead of 1 s for most errors)
+  and is logged. This happens in `SHOW`/`SHOWB` (macro `ELOG`, routine `elog`), so every
+  existing error is covered without touching the stages. Halting failures (stages 1-2) stay on
+  the display anyway and are not logged.
+- **Log:** `$0223-$026A`, the unused bottom of the HP return stack (volatile, rebuilt at every
+  HP boot; the diagnostic stack only reaches down to `$0270`). Never near cal RAM. It holds 16
+  entries per pass: ROM messages by index, RAM-buffer messages (`LINE 58.26HZ`, `AUXERR   256`,
+  `IN STAGE 5`...) as a copy of their text, up to 4 of those (more show `(TEXT LOST)`).
+  Errors past 16 are counted but not kept. Cleared at a real reset (not the watchdog test's
+  own reset) and after each pass; `RESTARTED` / `IN STAGE n` are the first entries of a pass.
+- **End of pass with errors:** after `ERRORS FOUND` / `CAL ERRORS`, `SHIFT=REVIEW` for 10 s (3 s was too short to catch in the emulator).
+  - **SHIFT** starts the review: `ERR 01 OF 05` (0.4 s), then the error with ERR lit.
+  - **DOWN** = next, **UP** = previous (both wrap). Each press acts once.
+  - **SHIFT** again, or 30 s without a key, ends the review and the next pass starts.
+  - No key within 3 s: the pass count and the next pass, as before.
+  A pass without errors is unchanged.
+- Keys from stage 8's table: SHIFT = row 2 col 1, DOWN = row 2 col 2, UP = row 2 col 3
+  (verify on the meter: stage 8's PRESS KEYS window names each key).
+- **Tests:** `test_error_review` (three errors: a ROM message, a RAM-buffer message and
+  U614; 2 s each; the review in both directions with wrap; the log cleared) and
+  `test_no_review_offer_without_errors`. The scratch-area check now allows `$0223-$026A`.
+  **Written without lwasm (cloud session): assemble and run `tests/test_diag.py` before
+  burning an EPROM.** Fault tests that read messages in a fixed time window may need longer
+  windows now that each error takes 1 s more.
 
 ## Using it
 ```

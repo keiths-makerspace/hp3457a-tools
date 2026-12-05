@@ -93,5 +93,37 @@ class TestDisplayExtension(unittest.TestCase):
         self.assertEqual((mcu.probes, len(mcu.records), mcu.pulling), (0, 0, False))
 
 
+
+@unittest.skipUnless(os.path.exists(ROM), "ROM image not present")
+class TestCommittedFrame(unittest.TestCase):
+    """Lcd.committed (what the virtual meter draws) changes only at PWO falling."""
+
+    def test_boot_frames_and_no_mid_transaction_change(self):
+        from emu3457 import Board
+        from display3457 import CHARSET, attach
+        b = Board(ROM)
+        dec, lcd = attach(b)
+        seen, changed_mid = [], []
+
+        def pwo(cycle, level):
+            if not level and (not seen or seen[-1] != lcd.committed):
+                seen.append(lcd.committed)
+
+        def frame(cycle, instr, bits):
+            if dec.prev & 1 and seen and lcd.committed != seen[-1]:
+                changed_mid.append(cycle)
+        dec.pwo_listeners.append(pwo)
+        dec.listeners.append(frame)
+        b.power_on()
+        b.run(seconds=5)
+        self.assertEqual(changed_mid, [])
+        texts = ["".join(CHARSET[c & 0x3F] for c, _ in cells) for cells, _ in seen]
+        codes = [{c for c, _ in cells} for cells, _ in seen]
+        i = codes.index({0x3A})                     # HP's power-on all-segments frame
+        self.assertEqual(texts[i + 1], " " * 12)
+        self.assertEqual(texts[i + 2], " ADDRESS= 0 ")
+        self.assertEqual(lcd.committed, (tuple(lcd.cells()), lcd.annun))   # idle: in step
+
+
 if __name__ == "__main__":
     unittest.main()
