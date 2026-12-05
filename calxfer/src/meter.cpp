@@ -38,9 +38,15 @@ std::string addr4(int a) {
 }  // namespace
 
 Meter::Meter(std::unique_ptr<Link> link, int gpib_addr) : link_(std::move(link)) {
-    // controller mode, no auto-read, EOI with the last byte, then the meter's address
-    for (const char* c : {"++mode 1", "++auto 0", "++eoi 1"}) send(c);
+    // Set every adapter setting this program relies on: the adapter keeps them from the
+    // last program that used it (WinGPIB turns on ++eot_enable 1 / ++eot_char 10, which adds
+    // an extra LF to every reply ending in EOI). Controller mode, no auto-read, EOI with the
+    // last byte, CR LF after commands, no EOT character, then the meter's address.
+    for (const char* c : {"++mode 1", "++auto 0", "++eoi 1", "++eos 0", "++eot_enable 0",
+                          "++read_tmo_ms 500"})
+        send(c);
     send("++addr " + std::to_string(gpib_addr));
+    link_->discard_input(200);           // anything a previous program left unread
 }
 
 void Meter::send(const std::string& cmd) { link_->write(cmd + "\n"); }
@@ -50,7 +56,10 @@ std::string Meter::query(const std::string& cmd, double wait_s) {
     auto t0 = std::chrono::steady_clock::now();
     for (;;) {
         send("++spoll");
-        int st = std::atoi(link_->read_line(3.0).c_str());
+        std::string line;
+        do line = link_->read_line(3.0);    // (an empty line is a stray terminator: skip it)
+        while (line.find_first_not_of(" \t") == std::string::npos);
+        int st = std::atoi(line.c_str());
         if (st & 0x10) break;
         double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (el > wait_s)

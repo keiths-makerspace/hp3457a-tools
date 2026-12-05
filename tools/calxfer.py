@@ -43,8 +43,23 @@ class Meter:
         self.s = socket.create_connection((host, port), timeout=timeout)
         self.f = self.s.makefile("rb")
         self.log = log
-        for c in ("++mode 1", "++auto 0", "++eoi 1", "++addr %d" % addr):
+        # every adapter setting this relies on: the adapter keeps the last program's (WinGPIB
+        # turns on ++eot_enable 1 / ++eot_char 10: an extra LF after every reply with EOI)
+        for c in ("++mode 1", "++auto 0", "++eoi 1", "++eos 0", "++eot_enable 0",
+                  "++read_tmo_ms 500", "++addr %d" % addr):
             self.send(c)
+        self._discard()
+
+    def _discard(self, quiet=0.2):
+        """Throw away anything a previous program left unread."""
+        self.s.settimeout(quiet)
+        try:
+            while self.s.recv(4096):
+                pass
+        except socket.timeout:
+            pass
+        finally:
+            self.s.settimeout(10.0)
 
     def send(self, line):
         self.s.sendall(line.encode() + b"\n")
@@ -55,7 +70,10 @@ class Meter:
         t0 = time.time()
         while True:
             self.send("++spoll")
-            st = int(self.f.readline())
+            line = b""
+            while not line.strip():                 # skip a stray empty line
+                line = self.f.readline()
+            st = int(line)
             if st & 0x10:
                 break
             if time.time() - t0 > wait:

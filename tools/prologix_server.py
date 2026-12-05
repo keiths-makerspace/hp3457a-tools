@@ -242,7 +242,10 @@ def serve(adapter, host, port, realtime=True, log=print, stop=None, ready=None, 
     hook(), if given, runs once per 10 ms slice in this thread (tools/vmeter.py uses it to
     deliver key presses and input changes to the same emulated meter)."""
     ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):      # Windows: SO_REUSEADDR would let a second
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)   # server share the port
+    else:
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     ls.bind((host, port))
     ls.listen(1)
     ls.setblocking(False)
@@ -255,7 +258,9 @@ def serve(adapter, host, port, realtime=True, log=print, stop=None, ready=None, 
         while not (stop and stop()):
             socks = [ls] + ([client] if client else [])
             r, _, _ = select.select(socks, [], [], 0)
-            for s in r:
+            # the current client first: if it has just closed, a new connection arriving in
+            # the same poll must not be turned away as a second client
+            for s in sorted(r, key=lambda s: s is ls):
                 if s is ls:
                     c, a = ls.accept()
                     if client:

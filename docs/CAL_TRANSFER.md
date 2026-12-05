@@ -106,9 +106,14 @@ fragile; 900 characters is still well under a second at HP-IB speeds.
 **Built 2026-12-05** in `hp3457a-tools/calxfer` (not yet committed there): `calxfer` (FLTK GUI)
 and `calxfer-cli`, CMake, FLTK 1.4.5 fetched and linked statically (Windows: one 0.96 MB
 `.exe`). Unit tests pass; `calxfer-cli` backup, check, restore and cycle pass end to end
-against the emulated meter over TCP. The GUI's clicks are still to be tried by hand (this
-session can't send input to windows), and the Linux build waits for the X11 `-dev` packages in
-WSL. `tools/calimage.py` reads the trailer too.
+against the emulated meter over TCP. **The GUI tried by Keith on the emulated meter
+(2026-12-05): connect, read, save, open and write (ENT on the meter) all worked; then a
+WinGPIB (old map) backup, the cal RAM corrupted with the emulator's fault injection, and the
+WinGPIB file written back with calxfer: restored.** Found on the way and fixed: calxfer now
+sets every Prologix setting it relies on at connect (WinGPIB leaves `++eot_enable 1`, which
+put a stray LF after every reply). Linux (WSL
+Ubuntu-26.04): builds without warnings; unit tests and calxfer-cli backup/check/cycle/restore
+pass against the emulator. macOS: not built yet. `tools/calimage.py` reads the trailer too.
 
 - **Where**: the public `hp3457a-tools` repo (MIT), since it contains no HP code. Before
   anything is pushed there, the usual copyright check of what leaves the machine.

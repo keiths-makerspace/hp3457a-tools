@@ -47,6 +47,15 @@ public:
         }
     }
 
+    void discard_input(int quiet_ms) override {
+        for (;;) {
+            size_t before = buf_.size();
+            fill(quiet_ms);
+            if (buf_.size() == before) break;   // quiet for quiet_ms
+        }
+        buf_.clear();
+    }
+
 protected:
     virtual void fill(int timeout_ms) = 0;   // append whatever arrives within timeout_ms
     std::string buf_;

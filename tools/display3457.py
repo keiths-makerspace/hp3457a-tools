@@ -101,7 +101,11 @@ class Lcd:
         self.history = []           # (cycle, text) whenever the text changes
         self.unknown = {}
         self.ignored = 0
-        self.committed = (tuple(self.cells()), 0)   # last complete frame (set at PWO fall)
+        # last complete frame (set at PWO fall). Before the first one: blank (code $20 in every
+        # position), not the all-zero registers, which decode as "@@@@@@@@@@@@". What real glass
+        # shows before its first update isn't known (verify); the virtual meter draws this while
+        # its window opens, before the CPU starts.
+        self.committed = (tuple((0x20, 0) for _ in range(12)), 0)
         self.commits = 0
 
     def pwo(self, cycle, level):

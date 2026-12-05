@@ -403,6 +403,12 @@ class TestCalxferCycle(unittest.TestCase):
         th.start()
         while not port:
             time.sleep(0.05)
+        # first a session as WinGPIB leaves the adapter: an extra LF after every EOI reply
+        # (++eot_enable 1, ++eot_char 10). calxfer must set the adapter up again itself.
+        import socket
+        with socket.create_connection(("127.0.0.1", port[0])) as s:
+            s.sendall(b"++eot_enable 1\n++eot_char 10\n")
+            time.sleep(0.3)
         out = []
         try:
             with self.assertRaises(SystemExit) as cm:
